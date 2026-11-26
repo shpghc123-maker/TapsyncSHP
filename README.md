@@ -30,7 +30,7 @@ It runs entirely offline. Your credentials stay on your machine. Nothing is ever
 - **Multi-device control** — drive multiple Tapo bulbs and light strips simultaneously over async I/O
 - **Frosted glass UI** — Windows acrylic blur composited via the undocumented `SetWindowCompositionAttribute` Win32 API
 - **System tray integration** — minimize-to-tray with full background operation and tray notifications
-- **Smart failure recovery** — consecutive-failure tracking auto-detects when devices go offline or the Tapo app takes over
+- **Smart failure recovery** — each device is retried on its own (session refresh or full reconnect every 2 s) with a non-blocking notice after 20 s without response; only when every device has been unreachable for 20 s does TapoSync stop and warn
 - **Portable executable** — single-folder build via PyInstaller, no installer or admin rights needed
 - **Zero telemetry** — no cloud, no analytics, no network calls beyond your local Wi-Fi
 
@@ -48,12 +48,44 @@ No installation. No admin privileges. No Python.
 4. Click **Save & Start**
 5. Minimize — TapoSync continues from the system tray
 
-TapoSync stores two files next to the executable:
+**Black bars (letterbox / pillarbox):** when watching a 2.39:1 movie on a 16:9 screen, the borders must be sampled from the real picture instead of the black bars. The default **Auto** mode (also in the tray menu) detects the bars every 250 ms on the reduced full frame: new bars are applied only after 1.5 s of consistent detections (fades to black and dark scenes don't shrink the picture), while bars disappearing (movie ends, back to the desktop) are applied immediately; subtitles drawn inside the bottom bar are ignored and detected bars snap to the presets below. The status label shows e.g. `Letterbox (auto): 12.8 % ↕ (≈2.39:1)`. You can also pick a fixed preset (`1.85:1`, `2.00:1`, `2.35:1`, `2.39:1 / 2.40:1`, `4:3`), resolved against the captured display's real resolution, or **Custom…** to enter each bar as a % of the screen. Changes apply instantly while running and are saved immediately. The active region always keeps at least 30 % of the screen height and width (auto crops at most 35 % per side). `python tools/test_letterbox.py` checks the detector and the hysteresis on synthetic frames.
+
+**Capture:** the **Capture** selector picks how the screen is read. **DXGI (GPU)** uses Desktop Duplication (via the `bettercam` package): ~2 ms per 1080p frame instead of 15–30 ms, it also captures exclusive-fullscreen games, and it only delivers a frame when the screen changed (a static screen costs nothing; counted as `idle_frames` in `[stats]`). **GDI (compatible)** is the classic `mss` capture. **Auto** (default) uses DXGI and falls back to GDI when it is not available (hybrid-GPU laptops, RDP sessions, `bettercam` not installed), showing "Using GDI capture (DXGI not available)". The backend in use is shown in the status label and as `src=` in `[stats]`. Resolution changes, lock screen or unplugging the display reopen the capture automatically.
+
+**Modo:** *Películas y videos musicales* follows cuts and motion at once; *Imágenes suaves* is for slow pictures: every change (cuts included) melts in slowly and neighbouring segments mix. The soft mode has its own smoothing, so the **Smoothing** selector is disabled there.
+
+**Smoothing:** the **Smoothing** selector (`Off`, `Low`, `Medium` — default —, `High`) applies a low-pass filter per segment/bulb, in real time units so it does not depend on how fast the strip answers: gradual changes and noise are smoothed, scene cuts (detected at the capture rate) are applied at once. Hue is averaged on the color circle, so red↔magenta never fades through green. Changes apply instantly while running.
+
+**Statistics:** the **Mostrar estadísticas** checkbox shows a one-line timing summary in the window and logs it about once per second as `[stats]` (capture backend, FPS, capture/compute p50/p95, send time and rate per device, frame age, dropped/skipped frames, errors). It is on by default when running from source and off in the exe.
+
+**Device problems:** if one device stops answering (unplugged, out of Wi-Fi range), the others keep syncing; after 20 s a non-blocking notice "Device 192.168.1.40 not responding; retrying…" is shown and TapoSync keeps retrying every 2 s (with a full reconnect), switching it back on by itself when it returns. Only when **all** devices have had no successful update for 20 s does TapoSync stop and show "TapoSync lost control of all devices…". On Stop/Quit every device is switched off (at most 3 s each, in parallel).
+
+TapoSync stores these files next to the executable:
 
 | File | Purpose |
 |---|---|
 | `.env` | Tapo credentials (local only, never uploaded) |
-| `tapo_devices.json` | Device IP and model configuration |
+| `tapo_devices.json` | Device and display configuration plus the options above (see below) |
+| `taposync.log` | Only in the exe (no console): rotating log, max 1 MB × 3 files (`taposync.log`, `.1`, `.2`) |
+
+`tapo_devices.json` keys (every key is optional; missing keys use the default, and files from older versions — just `monitor` + `devices`, or even the original flat list of devices — still load):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `monitor` | `0` | Display index in the **Display** selector |
+| `devices` | `[]` | List of `{"ip", "type", "edge", "mappings"}`: `type` is `L920`/`L930`/`L530`/`L535`/`L630`/`Generic`; `edge` (bulbs) is `all`/`top`/`bottom`/`left`/`right`; `mappings` (strips) is a list of `{"start", "end", "edge", "reverse"}` segment ranges |
+| `show_stats` | `true` from source, `false` in the exe | **Mostrar estadísticas** checkbox |
+| `letterbox` | `{"mode": "auto"}` | `{"mode": "off" \| "preset:<ratio>" \| "custom" \| "auto", "top", "bottom", "left", "right"}`, side fractions 0–0.45 (used by `custom`) |
+| `capture` | `"auto"` | `"auto"` \| `"dxgi"` \| `"gdi"` |
+| `tuning` | see below | Advanced, edited by hand (except `smoothing`) |
+
+`tuning` fields: `smoothing` (`"off"`/`"low"`/`"medium"`/`"high"`, default `"medium"`), `hue_eps` (4.0°) and `sv_eps` (3.0 %) — smaller color changes are not sent —, `keepalive_s` (2.0, resend the last color this often even if nothing changed), `win_timer_1ms` (`true`, 1 ms Windows timer resolution while syncing) `boost_priority` (`true`, above-normal process priority while syncing), `gamma` (1.4, strip brightness curve: 1.0 = linear, higher = darker shadows, 0.5-3.0) and `fixed_effect_id` (`true`, reuse one effect id per strip; `false` = a new random id per frame), `mode` (`"video"`/`"soft"`, set by the **Modo** selector), `soft_s` (0.8) and `soft_blur` (1.5) for the soft mode — higher = slower / more mixing between segments —, `trail_s` (0.5, strips: seconds a segment takes to fade out after a moving object leaves it; 0 = off), `spread` (1.0, strips: how much bright segments spill onto dark neighbours; 0 = off), `hw_transition` (`false`, experimental: strips fade between frames by themselves, slower) and `transition_ms` (350, length of that fade; whole-scene cuts always use 0).
+
+**Logging / debugging:** messages go to the console when running from source (and to `taposync.log` in the exe). Set the environment variable `TAPOSYNC_DEBUG=1` to also log debug details (timer/priority tweaks, retry attempts) and the `[stats]` line even when the checkbox is off:
+
+```powershell
+$env:TAPOSYNC_DEBUG = "1"; python TapoSync.py
+```
 
 ## Architecture
 
@@ -79,23 +111,25 @@ TapoSync stores two files next to the executable:
 │                 ▼                                             │
 │  ┌──────────────────────────────────────────────────────┐    │
 │  │  asyncio.run(_run)                                   │    │
-│  │                                                      │    │
-│  │  1. MSS screen grab (full monitor)                   │    │
-│  │  2. NumPy downsample (stride 40) → mean RGB          │    │
-│  │  3. RGB → HSV via colorsys                           │    │
-│  │  4. await dev.set_hue_saturation() + set_brightness() │   │
-│  │  5. Consecutive failure counter → auto-stop           │   │
-│  │  6. await asyncio.sleep(0.001) → next frame          │    │
+│  │   • device_sender task per device (1 req in flight)  │    │
+│  │   • supervisor: [stats] + 20 s lost-control check    │    │
+│  └──────────────▲───────────────────────────────────────┘    │
+│                 │ LatestFrame (single slot, newest wins)      │
+│  ┌──────────────┴───────────────────────────────────────┐    │
+│  │  Capture Thread (_capture_loop, ≤ MAX_CAPTURE_FPS)   │    │
+│  │   DXGI/GDI grab → SamplingPlan.compute → FrameColors │    │
 │  └──────────────────────────────────────────────────────┘    │
 └──────────────────────────────────────────────────────────────┘
 ```
 
 **Key design decisions:**
 
-- **Threaded async worker** — the capture loop runs `asyncio.run()` on a daemon thread to avoid blocking the Qt event loop, with `pyqtSignal` bridging status updates back to the UI thread safely
+- **Threaded async worker** — device I/O runs `asyncio.run()` on a daemon thread to avoid blocking the Qt event loop, with `pyqtSignal` bridging status updates back to the UI thread safely
+- **Pipelined capture and send** — a dedicated capture thread computes colors continuously and publishes them to a single-slot mailbox (`LatestFrame`); each device has its own asyncio task that always sends the newest frame, so a slow or offline device never slows capture or the other devices
 - **Win32 composition API** — the glass effect uses `ctypes` to call `SetWindowCompositionAttribute` with `ACCENT_ENABLE_BLURBEHIND`, a technique that bypasses Qt's compositor entirely for native Windows acrylic
-- **NumPy stride downsampling** — instead of resizing the frame, a `[::40, ::40]` stride slice reduces a full-resolution capture to ~50x30 samples before averaging, keeping per-frame cost under 1ms
-- **Consecutive failure detection** — rather than crashing on a single device timeout, the controller tracks sequential failures across all devices and only stops after a sustained loss of control (300 consecutive failures), gracefully notifying the user
+- **Single-pass vectorized color math** (`color.py`) — each frame is area-reduced (stride 4 + 4×4 block mean → ~120×67 cells at 1080p, computing only the cells the configured devices use), converted to HSV once, and every strip segment is aggregated at once with `np.add.reduceat` over segment bounds precomputed in a `SamplingPlan`; averaging 16 samples per cell removes the single-pixel flicker of plain stride sampling, at ~1–2 ms per frame. `tools/compare_color.py` compares it against the previous algorithm and prints live `[stats]`
+- **Lost-control detection** — rather than crashing on a single device timeout, each device tracks its last successful send (a session refresh doesn't count) and is retried independently; the controller only stops (notifying the user) when every device has gone more than 20 s (`ALL_DEVICES_LOST_S`) without one
+- **Bounded shutdown** — `stop(join=True)` never blocks the GUI for more than 2 s; a run that is still switching devices off finishes in the background and the next Start waits for it on its own thread
 
 ## Supported Devices
 
@@ -114,10 +148,31 @@ TapoSync stores two files next to the executable:
 
 ```bash
 pip install -r requirements.txt
-pyinstaller TapoSync.spec
+pyinstaller --clean --noconfirm TapoSync.spec
 ```
 
-Output: `dist/TapoSync/TapoSync.exe`
+Output: `dist/TapoSync/TapoSync.exe` with its dependencies in `dist/TapoSync/_internal/`.
+`.env`, `tapo_devices.json` and `taposync.log` are created next to `TapoSync.exe`.
+
+- **Version info:** the exe's file properties (version, description, GPL-3.0 notice) come from
+  `version_info.txt`. Bump `filevers`/`prodvers` and the `FileVersion`/`ProductVersion` strings there
+  for each release.
+- **UPX (optional):** if `upx` is on the `PATH` the build compresses binaries with it; otherwise UPX
+  is skipped automatically. To use it, download it from <https://upx.github.io/> and add its folder
+  to the `PATH`.
+- **Warnings:** check `build/TapoSync/warn-TapoSync.txt`. Entries for `numpy._core.*`,
+  `ctypes._C*`, `tapo.ApiClient` / `tapo.requests.*` (classes exported by the native `tapo`
+  module) and `IPython` (only used by `dotenv.ipython`) are harmless.
+
+### Checks
+
+```bash
+pip install ruff
+ruff check .                        # lint (config in ruff.toml)
+python tools/test_letterbox.py      # black-bar detector
+python tools/test_controller.py     # Start/Stop cycles, device outage/reconnect, config formats (fake devices)
+python tools/compare_color.py       # color algorithm vs. the original one
+```
 
 ### Automated Releases
 
@@ -133,8 +188,8 @@ git push origin v1.0.0
 | Layer | Technology |
 |---|---|
 | GUI | PyQt6 with Windows acrylic blur via Win32 API |
-| Screen capture | MSS (high-performance, no PIL dependency) |
-| Image processing | NumPy (stride-based downsampling + vectorized mean) |
+| Screen capture | DXGI Desktop Duplication via `bettercam` + `comtypes`, GDI fallback via MSS |
+| Image processing | NumPy (area downsampling + vectorized HSV + `reduceat` segment aggregation) |
 | Device control | Tapo Python SDK (async, local network) |
 | Packaging | PyInstaller (single-folder portable build) |
 | CI/CD | GitHub Actions (tag-triggered build + release) |

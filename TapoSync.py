@@ -15,35 +15,80 @@ Highlights:
 - User-friendly error messages for credentials, IP issues, and device control
 """
 
-import sys
-import json
 import asyncio
-import colorsys
-import os
-import threading
 import ctypes
+import json
+import logging
+import logging.handlers
+import os
+import statistics
+import sys
+import threading
+import time
 
-import numpy as np
 import mss
+import numpy as np
 from dotenv import load_dotenv
-
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QRectF
+from PyQt6.QtCore import QObject, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QActionGroup, QBrush, QColor, QIcon, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QLineEdit, QComboBox, QLabel, QMessageBox,
-    QSystemTrayIcon, QMenu, QStyle, QDialog, QFormLayout
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QStyle,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
 )
-from PyQt6.QtGui import QPalette, QColor, QIcon, QPainter, QPen, QBrush
-
 from tapo import ApiClient
-from tapo.requests import SegmentEffect, SegmentEffectType
+from tapo.requests import (
+    LightingEffect,
+    LightingEffectType,
+    SegmentEffect,
+    SegmentEffectType,
+)
+
+import capture
+import letterbox
+from color import (
+    DEFAULT_MODE,
+    MODE_SOFT,
+    MODE_VIDEO,
+    MODES,
+    OFF_STATE,
+    SMOOTHING_LEVELS,
+    SMOOTHING_TAU,
+    SPREAD_TAPS,
+    AdaptiveSmoother,
+    DevicePlan,
+    JumpTracker,
+    SamplingPlan,
+    SoftSmoother,
+    apply_gamma,
+    blur_matrix,
+    device_rows,
+    downsample_area,
+    normalize_mode,
+    normalize_smoothing,
+    reduction_factor,
+)
+
+# Newer tapo releases renamed SegmentEffectType.None to NONE
+SEGMENT_EFFECT_NONE = getattr(SegmentEffectType, "None", None) or SegmentEffectType.NONE
 
 
 DEVICE_TYPES = ["L920", "L930", "L530", "L535", "L630", "Generic"]
 ZONE_DEVICE_TYPES = {"L920", "L930"}
 STRIP_SEGMENTS = {"L920": 50, "L930": 50}  # Total addressable segments per model
-MIN_SAT = 1
-MIN_BRIGHTNESS = 8
 
 
 def _runtime_path(filename):
@@ -56,58 +101,659 @@ def _runtime_path(filename):
 
 
 CONFIG_FILE = _runtime_path("tapo_devices.json")
+LOG_FILE = _runtime_path("taposync.log")
+LOG_MAX_BYTES = 1_000_000
+LOG_BACKUP_COUNT = 2  # taposync.log + .1 + .2 -> at most 3 files of 1 MB
+
+log = logging.getLogger("taposync")
 
 # Initial load of .env if present
 load_dotenv(_runtime_path(".env"))
 
 
 # -----------------------------
+# Logging
+# -----------------------------
+
+def debug_env_enabled():
+    return os.getenv("TAPOSYNC_DEBUG", "").strip() == "1"
+
+
+def setup_logging():
+    """Configure the "taposync" logger: INFO by default, DEBUG with TAPOSYNC_DEBUG=1.
+
+    A frozen build without a console (windowed exe) writes to a rotating
+    taposync.log next to the executable instead of stdout.
+    """
+    log.setLevel(logging.DEBUG if debug_env_enabled() else logging.INFO)
+    if log.handlers:
+        return
+    log.propagate = False
+    no_console = getattr(sys, "frozen", False) and (sys.stdout is None or sys.stderr is None)
+    if no_console:
+        try:
+            handler = logging.handlers.RotatingFileHandler(
+                LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT, encoding="utf-8"
+            )
+        except OSError:
+            handler = logging.NullHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(threadName)s] %(message)s"))
+
+        # Tracebacks would otherwise vanish without a console
+        def excepthook(exc_type, exc, tb):
+            log.critical("Uncaught exception", exc_info=(exc_type, exc, tb))
+
+        def thread_excepthook(args):
+            name = args.thread.name if args.thread is not None else "?"
+            log.critical("Uncaught exception in thread %s", name,
+                         exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+        sys.excepthook = excepthook
+        threading.excepthook = thread_excepthook
+    else:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(handler)
+
+
+# -----------------------------
 # Helpers: credentials & config
 # -----------------------------
 
-def load_config():
-    if not os.path.exists(CONFIG_FILE):
-        return [], 0
+GAMMA_MIN, GAMMA_MAX = 0.5, 3.0
+TRAIL_MAX_S, SPREAD_MAX = 3.0, 2.0
+SOFT_MAX_S, SOFT_BLUR_MAX = 10.0, 10.0
 
+DEFAULT_TUNING = {
+    "hue_eps": 4.0,
+    "sv_eps": 3.0,
+    "keepalive_s": 2.0,
+    "win_timer_1ms": True,
+    "boost_priority": True,
+    "smoothing": "medium",  # "off" | "low" | "medium" | "high"
+    "mode": DEFAULT_MODE,   # "video" | "soft"
+    "soft_s": 0.8,          # soft mode: time constant (s) of each of its two filters
+    "soft_blur": 1.5,       # soft mode: mixing between neighbouring segments (segments; 0 = off)
+    "gamma": 1.4,           # strip brightness curve: 1.0 = linear, higher = darker shadows
+    "fixed_effect_id": True,  # reuse one effect id per strip, so frames update it in place
+    "trail_s": 0.5,         # strips: a segment left by a moving object fades out over this time (0 = off)
+    "spread": 1.0,          # strips: how much bright segments spill onto dark neighbours (0 = off)
+    # Experimental: strips fade between frames by themselves. Slower (~300 vs ~244 ms per frame
+    # on an L930) and it did not make motion look smoother.
+    "hw_transition": False,
+    "transition_ms": 350.0,  # length of that fade (scene cuts use 0)
+}
+
+# Defaults for every top-level key of tapo_devices.json (missing keys fall back to these)
+DEFAULT_CONFIG = {
+    "monitor": 0,
+    "devices": [],
+    "show_stats": not getattr(sys, "frozen", False),  # visible as a script, hidden in the exe
+    "letterbox": letterbox.normalize_config(None),     # mode "auto"
+    "capture": capture.DEFAULT_CAPTURE,
+    "tuning": DEFAULT_TUNING,
+}
+
+
+def _read_config():
+    """Raw config dict ({} if missing or unreadable).
+
+    The original format (a flat list of devices) is returned as {"devices": [...]}.
+    """
     try:
         with open(CONFIG_FILE, "r") as f:
             data = json.load(f)
-
-        # Support both old list format and new object format
-        monitor_index = 0
-        if isinstance(data, dict):
-            monitor_index = data.get("monitor", 0)
-            data = data.get("devices", [])
-
-        cleaned = []
-        if isinstance(data, list):
-            for d in data:
-                if not isinstance(d, dict):
-                    continue
-                ip = str(d.get("ip", "") or "")
-                typ = d.get("type", "Generic")
-                if typ not in DEVICE_TYPES:
-                    typ = "Generic"
-                mappings = d.get("mappings", [])
-                if not mappings and typ in ZONE_DEVICE_TYPES:
-                    # Backward compat: convert old zones/position format
-                    position = d.get("position", "bottom")
-                    if position not in ("top", "bottom", "left", "right"):
-                        position = "bottom"
-                    total = STRIP_SEGMENTS.get(typ, 50)
-                    mappings = [{"start": 0, "end": total - 1, "edge": position}]
-                edge = d.get("edge", "all")
-                if edge not in ("all", "bottom", "top", "left", "right"):
-                    edge = "all"
-                cleaned.append({"ip": ip, "type": typ, "mappings": mappings, "edge": edge})
-        return cleaned, monitor_index
-    except Exception:
-        return [], 0
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.warning("Could not read %s: %s", CONFIG_FILE, e)
+        return {}
+    if isinstance(data, list):
+        return {"devices": data}
+    return data if isinstance(data, dict) else {}
 
 
-def save_config(devices, monitor_index=0):
+def _write_config(data):
     with open(CONFIG_FILE, "w") as f:
-        json.dump({"monitor": monitor_index, "devices": devices}, f, indent=4)
+        json.dump(data, f, indent=4)
+
+
+def _clean_devices(raw):
+    cleaned = []
+    if not isinstance(raw, list):
+        return cleaned
+    for d in raw:
+        if not isinstance(d, dict):
+            continue
+        ip = str(d.get("ip", "") or "")
+        typ = d.get("type", "Generic")
+        if typ not in DEVICE_TYPES:
+            typ = "Generic"
+        mappings = d.get("mappings", [])
+        if not isinstance(mappings, list):
+            mappings = []
+        if not mappings and typ in ZONE_DEVICE_TYPES:
+            # Backward compat: convert old zones/position format
+            position = d.get("position", "bottom")
+            if position not in ("top", "bottom", "left", "right"):
+                position = "bottom"
+            total = STRIP_SEGMENTS.get(typ, 50)
+            mappings = [{"start": 0, "end": total - 1, "edge": position}]
+        edge = d.get("edge", "all")
+        if edge not in ("all", "bottom", "top", "left", "right"):
+            edge = "all"
+        cleaned.append({"ip": ip, "type": typ, "mappings": mappings, "edge": edge})
+    return cleaned
+
+
+def load_config():
+    """Return (devices, monitor_index); accepts the original flat-list format too."""
+    data = _read_config()
+    try:
+        monitor_index = max(0, int(data.get("monitor", DEFAULT_CONFIG["monitor"])))
+    except (TypeError, ValueError):
+        monitor_index = DEFAULT_CONFIG["monitor"]
+    return _clean_devices(data.get("devices", DEFAULT_CONFIG["devices"])), monitor_index
+
+
+def load_show_stats():
+    """Read the "show_stats" flag, falling back to the default."""
+    data = _read_config()
+    if "show_stats" in data:
+        return bool(data["show_stats"])
+    return DEFAULT_CONFIG["show_stats"]
+
+
+def _read_tuning_raw():
+    tuning = _read_config().get("tuning")
+    return tuning if isinstance(tuning, dict) else None
+
+
+def load_tuning():
+    """Read optional send-filter tuning ("tuning" key), falling back to defaults per field."""
+    defaults = DEFAULT_CONFIG["tuning"]
+    tuning = dict(defaults)
+    raw = _read_tuning_raw() or {}
+    for key, default in defaults.items():
+        if key == "smoothing":
+            tuning[key] = normalize_smoothing(raw.get(key, default))
+            continue
+        if key == "mode":
+            tuning[key] = normalize_mode(raw.get(key, default))
+            continue
+        if isinstance(default, bool):
+            value = raw.get(key, default)
+            if isinstance(value, bool):
+                tuning[key] = value
+            continue
+        try:
+            value = float(raw.get(key, default))
+            if value >= 0:
+                tuning[key] = value
+        except (TypeError, ValueError):
+            pass
+    # json also accepts NaN/Infinity; NaN fails every comparison
+    tuning["gamma"] = min(max(tuning["gamma"], GAMMA_MIN), GAMMA_MAX)
+    tuning["transition_ms"] = min(tuning["transition_ms"], float(TRANSITION_MAX_MS))
+    tuning["trail_s"] = min(tuning["trail_s"], TRAIL_MAX_S)
+    tuning["spread"] = min(tuning["spread"], SPREAD_MAX)
+    tuning["soft_s"] = min(tuning["soft_s"], SOFT_MAX_S)
+    tuning["soft_blur"] = min(tuning["soft_blur"], SOFT_BLUR_MAX)
+    return tuning
+
+
+def load_letterbox():
+    """Read the "letterbox" black-bar config (default mode "auto")."""
+    return letterbox.normalize_config(_read_config().get("letterbox", DEFAULT_CONFIG["letterbox"]))
+
+
+def load_capture():
+    """Read the "capture" backend preference ("auto" | "dxgi" | "gdi"), default "auto"."""
+    return capture.normalize_capture(_read_config().get("capture", DEFAULT_CONFIG["capture"]))
+
+
+def save_config(devices, monitor_index=0, show_stats=None, letterbox_cfg=None, capture_mode=None):
+    """Write devices/monitor (and optionally the UI options); other saved keys such as "tuning" are kept."""
+    data = _read_config()
+    if show_stats is None:
+        show_stats = load_show_stats()
+    if letterbox_cfg is None:
+        letterbox_cfg = load_letterbox()
+    if capture_mode is None:
+        capture_mode = load_capture()
+    data.update({
+        "monitor": monitor_index,
+        "devices": devices,
+        "show_stats": bool(show_stats),
+        "letterbox": letterbox.normalize_config(letterbox_cfg),
+        "capture": capture.normalize_capture(capture_mode),
+    })
+    _write_config(data)
+
+
+def _update_config_key(key, value):
+    """Persist a single top-level key, keeping the rest of the config intact."""
+    data = _read_config()
+    data.setdefault("monitor", DEFAULT_CONFIG["monitor"])
+    data.setdefault("devices", [])
+    data[key] = value
+    _write_config(data)
+
+
+def save_show_stats(show_stats):
+    """Persist only the "show_stats" flag, keeping the rest of the config intact."""
+    _update_config_key("show_stats", bool(show_stats))
+
+
+def save_letterbox(letterbox_cfg):
+    """Persist only the "letterbox" config, keeping the rest of the config intact."""
+    _update_config_key("letterbox", letterbox.normalize_config(letterbox_cfg))
+
+
+def save_capture(capture_mode):
+    """Persist only the "capture" backend preference, keeping the rest of the config intact."""
+    _update_config_key("capture", capture.normalize_capture(capture_mode))
+
+
+def save_smoothing(level):
+    """Persist only tuning["smoothing"], keeping the other tuning fields and config intact."""
+    tuning = dict(_read_tuning_raw() or {})
+    tuning["smoothing"] = normalize_smoothing(level)
+    _update_config_key("tuning", tuning)
+
+
+def save_mode(mode):
+    """Persist only tuning["mode"], keeping the other tuning fields and config intact."""
+    tuning = dict(_read_tuning_raw() or {})
+    tuning["mode"] = normalize_mode(mode)
+    _update_config_key("tuning", tuning)
+
+
+# -----------------------------
+# Windows jitter tweaks (timer resolution + process priority)
+# -----------------------------
+
+NORMAL_PRIORITY_CLASS = 0x20
+ABOVE_NORMAL_PRIORITY_CLASS = 0x8000
+THREAD_PRIORITY_ABOVE_NORMAL = 1
+
+
+def _win_api():
+    """Private WinDLL handles with explicit prototypes (keeps global ctypes.windll untouched)."""
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32")
+    winmm = ctypes.WinDLL("winmm")
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentThread.restype = wintypes.HANDLE
+    kernel32.GetCurrentThread.argtypes = []
+    kernel32.SetPriorityClass.restype = wintypes.BOOL
+    kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.SetThreadPriority.restype = wintypes.BOOL
+    kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    winmm.timeBeginPeriod.restype = wintypes.UINT
+    winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+    winmm.timeEndPeriod.restype = wintypes.UINT
+    winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+    return kernel32, winmm
+
+
+class WindowsTweaks:
+    """1 ms timer resolution + ABOVE_NORMAL priority while syncing; no-op outside Windows.
+
+    Process-wide state is reference counted so overlapping runs stay balanced.
+    """
+
+    _lock = threading.Lock()
+    _timer_refs = 0
+    _priority_refs = 0
+    _api = None
+
+    def __init__(self, win_timer_1ms=True, boost_priority=True):
+        self.win_timer_1ms = bool(win_timer_1ms)
+        self.boost_priority = bool(boost_priority)
+        self._timer_on = False
+        self._priority_on = False
+
+    @classmethod
+    def from_tuning(cls, tuning):
+        return cls(tuning.get("win_timer_1ms", True), tuning.get("boost_priority", True))
+
+    @classmethod
+    def _get_api(cls):
+        if cls._api is None:
+            cls._api = _win_api()
+        return cls._api
+
+    def apply(self):
+        if sys.platform != "win32" or self._timer_on or self._priority_on:
+            return
+        if not (self.win_timer_1ms or self.boost_priority):
+            return
+        with WindowsTweaks._lock:
+            try:
+                kernel32, winmm = self._get_api()
+            except (OSError, AttributeError):
+                return
+            if self.win_timer_1ms:
+                try:
+                    if winmm.timeBeginPeriod(1) == 0:  # TIMERR_NOERROR
+                        self._timer_on = True
+                        WindowsTweaks._timer_refs += 1
+                except OSError:
+                    pass
+            if self.boost_priority:
+                try:
+                    if WindowsTweaks._priority_refs > 0 or kernel32.SetPriorityClass(
+                        kernel32.GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS
+                    ):
+                        self._priority_on = True
+                        WindowsTweaks._priority_refs += 1
+                except OSError:
+                    pass
+        timer = "1ms" if self._timer_on else "default"
+        prio = "above_normal" if self._priority_on else "normal"
+        log.debug("[tweaks] timer=%s priority=%s", timer, prio)
+
+    def restore(self):
+        if sys.platform != "win32" or not (self._timer_on or self._priority_on):
+            return
+        with WindowsTweaks._lock:
+            kernel32, winmm = self._get_api()
+            if self._timer_on:
+                self._timer_on = False
+                WindowsTweaks._timer_refs -= 1
+                try:
+                    winmm.timeEndPeriod(1)
+                except OSError:
+                    pass
+            if self._priority_on:
+                self._priority_on = False
+                WindowsTweaks._priority_refs -= 1
+                if WindowsTweaks._priority_refs == 0:
+                    try:
+                        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), NORMAL_PRIORITY_CLASS)
+                    except OSError:
+                        pass
+        log.debug("[tweaks] restored")
+
+    @classmethod
+    def boost_current_thread(cls):
+        """Raise the calling thread to THREAD_PRIORITY_ABOVE_NORMAL (dies with the thread)."""
+        if sys.platform != "win32":
+            return
+        try:
+            kernel32, _ = cls._get_api()
+            kernel32.SetThreadPriority(kernel32.GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)
+        except (OSError, AttributeError):
+            pass
+
+
+# -----------------------------
+# Loop timing statistics
+# -----------------------------
+
+def _p50_p95(samples):
+    """Return (p50, p95) of a list of samples."""
+    if not samples:
+        return 0.0, 0.0
+    if len(samples) == 1:
+        return samples[0], samples[0]
+    q = statistics.quantiles(samples, n=20, method="inclusive")
+    return q[9], q[18]
+
+
+class LoopStats:
+    """Thread-safe timing accumulator, reported about once per second.
+
+    Capture/compute samples come from the producer thread; send/age samples
+    come from the per-device asyncio tasks.
+    """
+
+    def __init__(self, interval=1.0):
+        self.interval = interval
+        self._lock = threading.Lock()
+        self.backend = "-"  # capture backend in use (persists across reports)
+        self._reset(time.perf_counter())
+
+    def _reset(self, now):
+        self.capture_ms = []
+        self.compute_ms = []
+        self.loop_ms = []
+        self.send_ms = {}
+        self.age_ms = []
+        self.frames = 0
+        self.idle_frames = 0
+        self.dropped = 0
+        self.errors = 0
+        self.skipped = 0
+        self._last_report = now
+
+    def set_backend(self, name):
+        with self._lock:
+            self.backend = name
+
+    def add_idle(self):
+        """Producer: the capture backend reported no new frame (static screen)."""
+        with self._lock:
+            self.idle_frames += 1
+
+    def add_frame(self, capture_ms, compute_ms, loop_ms, dropped_prev=False):
+        """Producer: one captured+computed frame was published."""
+        with self._lock:
+            self.capture_ms.append(capture_ms)
+            self.compute_ms.append(compute_ms)
+            self.loop_ms.append(loop_ms)
+            self.frames += 1
+            if dropped_prev:
+                self.dropped += 1
+
+    def add_send(self, ip, ms, age_ms=None, error=False):
+        """Device task: one request finished (successfully or not)."""
+        with self._lock:
+            self.send_ms.setdefault(ip, []).append(ms)
+            if age_ms is not None:
+                self.age_ms.append(age_ms)
+            if error:
+                self.errors += 1
+
+    def add_skip(self):
+        """Device task: a frame was not sent because nothing changed noticeably."""
+        with self._lock:
+            self.skipped += 1
+
+    def maybe_report(self, now=None):
+        """Return a one-line summary and reset if the interval elapsed, else None."""
+        if now is None:
+            now = time.perf_counter()
+        with self._lock:
+            elapsed = now - self._last_report
+            if elapsed < self.interval:
+                return None
+
+            def fmt(samples, decimals=0):
+                p50, p95 = _p50_p95(samples)
+                return f"{p50:.{decimals}f}/{p95:.{decimals}f}ms"
+
+            fps = self.frames / elapsed if elapsed > 0 else 0.0
+            drop_rate = (self.dropped / self.frames * 100.0) if self.frames else 0.0
+            parts = [
+                f"[stats] src={self.backend}",
+                f"fps={fps:.1f}",
+                f"cap p50/p95={fmt(self.capture_ms)}",
+                f"comp={fmt(self.compute_ms, 1)}",
+            ]
+            for ip, samples in self.send_ms.items():
+                hz = len(samples) / elapsed if elapsed > 0 else 0.0
+                parts.append(f"send {ip}={fmt(samples)}@{hz:.1f}Hz")
+            parts.append(f"age={fmt(self.age_ms)}")
+            parts.append(f"loop={fmt(self.loop_ms)}")
+            parts.append(f"drop={drop_rate:.0f}%")
+            skip_rate = self.skipped / elapsed if elapsed > 0 else 0.0
+            parts.append(f"skip={skip_rate:.0f}")
+            parts.append(f"idle_frames={self.idle_frames}")
+            if self.errors:
+                parts.append(f"err={self.errors}")
+            line = " ".join(parts)
+            self._reset(now)
+            return line
+
+
+# -----------------------------
+# Frame capture loop settings (color math lives in color.py)
+# -----------------------------
+
+MAX_CAPTURE_FPS = 60
+DXGI_RETRY_SECONDS = 5.0       # after falling back to GDI mid-run, retry DXGI (doubling) ...
+DXGI_RETRY_MAX_SECONDS = 60.0  # ... up to this interval
+ALL_DEVICES_LOST_S = 20.0    # every device without a successful send this long -> stop and warn
+DEVICE_LOST_S = 20.0         # one device without a successful send this long -> non-blocking notice
+DEVICE_RETRY_S = 2.0         # retry interval for a device that keeps failing
+DEVICE_CONNECT_TIMEOUT_S = 10.0  # cap for one reconnect attempt (tapo's own default is 30 s)
+DEVICE_OFF_TIMEOUT_S = 3.0   # cap for turning one device off on Stop
+STOP_JOIN_TIMEOUT_S = 2.0    # max time stop(join=True) blocks the GUI thread
+PREVIOUS_RUN_WAIT_S = 15.0   # a new run waits (off the GUI thread) for the previous one to finish
+LOW_V_HUE_IGNORE = 8   # below this (LED) brightness a hue change is imperceptible
+RAMP_POLL_S = 0.03     # with no new frames, pace of the steps that finish a fade
+IDLE_PAUSE_S = 0.002   # breather after a DXGI wait that brought no new image
+DXGI_WAIT_MS = 50      # max time the capture thread blocks waiting for a new desktop frame
+TRANSITION_MAX_MS = 6000
+HW_TAU_SCALE = 0.5     # software smoothing left when the strip fades by itself (avoids adding lags)
+EFFECT_ID_PREFIX = "7a906f5fc0d84e2b9d31"   # + device index -> 32 hex chars
+
+
+async def connect_device(client, typ, ip):
+    """Open the tapo handler for one configured device and switch it on."""
+    factories = {
+        "L920": "l920",
+        "L930": "l930",
+        "L530": "l530",
+        "L535": "l535",
+        "L630": "l630",
+    }
+    # tapo >= 0.9 removed ApiClient.generic(); a color-bulb handler covers what "Generic" needs
+    factory = factories.get(typ) or ("generic" if hasattr(client, "generic") else "l530")
+    dev = await getattr(client, factory)(ip)
+    await dev.on()
+    return dev
+
+
+def error_text(err):
+    """Readable error for logs (timeouts have an empty str())."""
+    return str(err) or type(err).__name__
+
+
+def is_session_error(err):
+    """True for errors that only need refresh_session() instead of a full reconnect."""
+    text = str(err)
+    return "SessionTimeout" in text or "403" in text
+
+
+async def turn_off_devices(devices):
+    """Switch every device off concurrently; failures/timeouts of one don't affect the others."""
+    async def off(entry):
+        try:
+            await asyncio.wait_for(entry["dev"].off(), DEVICE_OFF_TIMEOUT_S)
+        except Exception as e:
+            log.warning("Could not turn off %s: %s", entry["ip"], error_text(e))
+
+    await asyncio.gather(*(off(entry) for entry in devices))
+
+
+RAMP_HUE_EPS = 1.0   # skip thresholds while the smoother is ramping (deg / %)
+RAMP_SV_EPS = 1.0
+
+
+def payload_changed(prev, new, hue_eps, sv_eps):
+    """True if new differs noticeably from prev (both (values Nx3, off mask N)).
+
+    The brightness threshold shrinks with brightness (10 % of it, at least 1): a 3-point
+    step is invisible at 80 % but very visible at 5 %.
+    """
+    if prev is None or new is None:
+        return True
+    prev_vals, prev_off = prev
+    new_vals, new_off = new
+    if prev_vals.shape != new_vals.shape or np.any(prev_off != new_off):
+        return True
+    on = ~new_off
+    if not np.any(on):
+        return False
+    a = prev_vals[on]
+    b = new_vals[on]
+    dh = np.abs(a[:, 0] - b[:, 0]) % 360.0
+    dh = np.minimum(dh, 360.0 - dh)
+    dh[np.maximum(a[:, 2], b[:, 2]) < LOW_V_HUE_IGNORE] = 0.0
+    ds = np.abs(a[:, 1] - b[:, 1])
+    ds[np.maximum(a[:, 2], b[:, 2]) < LOW_V_HUE_IGNORE] = 0.0
+    dv = np.abs(a[:, 2] - b[:, 2])
+    v_eps = np.minimum(sv_eps, np.maximum(1.0, 0.1 * np.maximum(a[:, 2], b[:, 2])))
+    return bool(dh.max() >= hue_eps or ds.max() >= sv_eps or np.any(dv >= v_eps))
+
+
+class LatestFrame:
+    """Single-slot mailbox: newest frame wins, older unread frames are discarded."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._version = 0
+        self._data = None
+        self._taken = True
+        self._closed = False
+        self._wakers = []   # (loop, asyncio.Event) of asyncio consumers
+
+    def subscribe(self, loop):
+        """Return an asyncio.Event (owned by ``loop``) that is set on every publish/close."""
+        event = asyncio.Event()
+        with self._cond:
+            self._wakers.append((loop, event))
+        return event
+
+    def _wake(self):
+        for loop, event in self._wakers:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:    # loop already closed
+                pass
+
+    def publish(self, data):
+        """Store data as the newest frame. Returns True if the previous one was never read."""
+        with self._cond:
+            dropped_prev = self._data is not None and not self._taken
+            self._version += 1
+            self._data = data
+            self._taken = False
+            self._cond.notify_all()
+            self._wake()
+            return dropped_prev
+
+    def take_newer(self, seen_version):
+        """Non-blocking wait_newer: (version, data), or (seen_version, None) if nothing newer."""
+        with self._cond:
+            if self._closed or self._version <= seen_version:
+                return seen_version, None
+            self._taken = True
+            return self._version, self._data
+
+    def wait_newer(self, seen_version, timeout):
+        """Block until a version newer than seen_version exists (or timeout/close).
+
+        Returns (version, data); on timeout or close returns (seen_version, None).
+        """
+        with self._cond:
+            self._cond.wait_for(
+                lambda: self._closed or self._version > seen_version, timeout
+            )
+            if self._closed or self._version <= seen_version:
+                return seen_version, None
+            self._taken = True
+            return self._version, self._data
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+            self._wake()
 
 
 def get_credentials():
@@ -339,12 +985,19 @@ class MonitorPreviewWidget(QWidget):
         super().__init__(parent)
         self._total = total
         self._assignments = {}
+        self._bars = (0.0, 0.0, 0.0, 0.0)  # black-bar fractions (top, bottom, left, right)
         self.setMinimumSize(280, 170)
         self.setFixedHeight(170)
 
     def set_assignments(self, assignments):
         self._assignments = dict(assignments)
         self.update()
+
+    def set_bars(self, fracs):
+        fracs = tuple(fracs)
+        if fracs != self._bars:
+            self._bars = fracs
+            self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -359,11 +1012,32 @@ class MonitorPreviewWidget(QWidget):
         p.setBrush(QBrush(QColor(20, 24, 40, 80)))
         p.drawRoundedRect(mon, 6, 6)
 
+        # Black bars (cropped away) and the active region the borders are sampled from
+        top, bottom, left, right = self._bars
+        active = QRectF(
+            mon.left() + left * mon.width(), mon.top() + top * mon.height(),
+            mon.width() * (1 - left - right), mon.height() * (1 - top - bottom),
+        )
+        if any(self._bars):
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(0, 0, 0, 170)))
+            for rect in (
+                QRectF(mon.left(), mon.top(), mon.width(), active.top() - mon.top()),
+                QRectF(mon.left(), active.bottom(), mon.width(), mon.bottom() - active.bottom()),
+                QRectF(mon.left(), active.top(), active.left() - mon.left(), active.height()),
+                QRectF(active.right(), active.top(), mon.right() - active.right(), active.height()),
+            ):
+                if rect.width() > 0 and rect.height() > 0:
+                    p.drawRect(rect)
+            p.setPen(QPen(QColor(200, 200, 255, 120), 1, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(active)
+
         p.setPen(QColor(200, 200, 255, 50))
         font = p.font()
         font.setPointSize(8)
         p.setFont(font)
-        p.drawText(mon, Qt.AlignmentFlag.AlignCenter, "Screen")
+        p.drawText(active, Qt.AlignmentFlag.AlignCenter, "Screen")
 
         # Group segments by edge and find contiguous runs
         edge_segs = {e: [] for e in EDGES}
@@ -409,7 +1083,7 @@ class ZoneMappingDialog(QDialog):
     """Interactive dialog: click segments on a visual strip, light them up IRL,
     then assign the selection to a screen edge."""
 
-    def __init__(self, ip, device_type, mappings=None, total_segments=50, parent=None):
+    def __init__(self, ip, device_type, mappings=None, total_segments=50, parent=None, letterbox_fracs=None):
         super().__init__(parent)
         self.setWindowTitle("Map Strip Zones")
         self.setMinimumWidth(520)
@@ -438,6 +1112,14 @@ class ZoneMappingDialog(QDialog):
         layout.addWidget(self._status)
 
         self._monitor = MonitorPreviewWidget(total_segments)
+        if callable(letterbox_fracs):
+            # Follow the crop in effect (auto detection changes it while TapoSync runs)
+            self._monitor.set_bars(letterbox_fracs())
+            self._bars_timer = QTimer(self)
+            self._bars_timer.timeout.connect(lambda: self._monitor.set_bars(letterbox_fracs()))
+            self._bars_timer.start(500)
+        elif letterbox_fracs:
+            self._monitor.set_bars(letterbox_fracs)
         layout.addWidget(self._monitor)
 
         strip_label = QLabel("Click & drag to select segments (they light up on the real strip):")
@@ -513,8 +1195,10 @@ class ZoneMappingDialog(QDialog):
                     "Connected! Select segments and assign to edges."))
                 QTimer.singleShot(0, self._all_off)
             except Exception as e:
-                QTimer.singleShot(0, lambda: self._status.setText(
-                    f"Live preview unavailable ({e}). You can still map visually."))
+                # e is unbound after the except block, so format the text now
+                text = f"Live preview unavailable ({e}). You can still map visually."
+                log.warning("Zone preview: could not connect %s: %s", ip, e)
+                QTimer.singleShot(0, lambda: self._status.setText(text))
 
         f = asyncio.run_coroutine_threadsafe(_do(), self._loop)
         f.add_done_callback(_done)
@@ -523,7 +1207,7 @@ class ZoneMappingDialog(QDialog):
         """Send a full-strip segment effect (50 states, one per segment)."""
         if not self._dev:
             return
-        NONE_TYPE = getattr(SegmentEffectType, "None")
+        NONE_TYPE = SEGMENT_EFFECT_NONE
 
         async def _send():
             seg_ends = list(range(self._total))
@@ -686,6 +1370,93 @@ class ZoneMappingDialog(QDialog):
 
 
 # -----------------------------
+# Black bars (letterbox / pillarbox)
+# -----------------------------
+
+# (label, mode) shown in the main-window combo and the tray "Black bars" submenu
+LETTERBOX_OPTIONS = [
+    ("Off", letterbox.MODE_OFF),
+    ("1.85:1", letterbox.preset_mode("1.85:1")),
+    ("2.00:1", letterbox.preset_mode("2.00:1")),
+    ("2.35:1", letterbox.preset_mode("2.35:1")),
+    ("2.39:1 / 2.40:1", letterbox.preset_mode("2.39:1")),
+    ("4:3 (pillarbox)", letterbox.preset_mode("4:3")),
+    ("Custom…", letterbox.MODE_CUSTOM),
+    ("Auto", letterbox.MODE_AUTO),
+]
+LETTERBOX_MODES = [mode for _, mode in LETTERBOX_OPTIONS]
+
+CAPTURE_OPTIONS = [
+    ("Auto (DXGI, GDI fallback)", capture.CAPTURE_AUTO),
+    ("DXGI (GPU)", capture.CAPTURE_DXGI),
+    ("GDI (compatible)", capture.CAPTURE_GDI),
+]
+CAPTURE_MODES = [mode for _, mode in CAPTURE_OPTIONS]
+
+SMOOTHING_OPTIONS = [("Off", "off"), ("Low", "low"), ("Medium", "medium"), ("High", "high")]
+SMOOTHING_MODES = [mode for _, mode in SMOOTHING_OPTIONS]
+assert set(SMOOTHING_MODES) == set(SMOOTHING_LEVELS)
+
+MODE_OPTIONS = [("Películas y videos musicales", MODE_VIDEO), ("Imágenes suaves", MODE_SOFT)]
+MODE_KEYS = [mode for _, mode in MODE_OPTIONS]
+assert set(MODE_KEYS) == set(MODES)
+
+
+class LetterboxDialog(QDialog):
+    """Custom black-bar crop: four percentages of the captured screen."""
+
+    def __init__(self, fracs=(0.0, 0.0, 0.0, 0.0), parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Custom black bars")
+        self.setMinimumWidth(300)
+
+        layout = QVBoxLayout()
+        hint = QLabel("Black bar size as % of the screen. Borders are sampled inside the remaining area.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        self._spins = {}
+        for side, frac in zip(letterbox.SIDES, fracs):
+            spin = QDoubleSpinBox()
+            spin.setRange(0.0, letterbox.MAX_BAR_FRAC * 100)
+            spin.setSingleStep(0.5)
+            spin.setDecimals(1)
+            spin.setSuffix(" %")
+            spin.setValue(round(frac * 100, 1))
+            self._spins[side] = spin
+            form.addRow(f"{side.capitalize()}:", spin)
+        layout.addLayout(form)
+
+        buttons = QHBoxLayout()
+        ok_btn = QPushButton("OK")
+        ok_btn.clicked.connect(self._on_ok)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        buttons.addWidget(ok_btn)
+        buttons.addWidget(cancel_btn)
+        layout.addLayout(buttons)
+        self.setLayout(layout)
+
+    def _on_ok(self):
+        v = {s: spin.value() for s, spin in self._spins.items()}
+        max_pair = (1 - letterbox.MIN_ACTIVE_FRAC) * 100
+        if v["top"] + v["bottom"] > max_pair or v["left"] + v["right"] > max_pair:
+            QMessageBox.warning(
+                self, "Black bars",
+                f"Top + Bottom and Left + Right must each be at most {max_pair:.0f} % "
+                f"(at least {letterbox.MIN_ACTIVE_FRAC * 100:.0f} % of the screen must remain).",
+            )
+            return
+        self.accept()
+
+    def get_config(self):
+        cfg = {"mode": letterbox.MODE_CUSTOM}
+        cfg.update({s: spin.value() / 100.0 for s, spin in self._spins.items()})
+        return letterbox.normalize_config(cfg)
+
+
+# -----------------------------
 # Device Row Widget
 # -----------------------------
 
@@ -747,7 +1518,9 @@ class DeviceRow(QWidget):
         ip = self.ip_box.text().strip()
         device_type = self.type_box.currentText()
         total = STRIP_SEGMENTS.get(device_type, 50)
-        dlg = ZoneMappingDialog(ip, device_type, self._mappings, total, self)
+        win = self.window()
+        fracs = win.current_letterbox_fracs if hasattr(win, "current_letterbox_fracs") else None
+        dlg = ZoneMappingDialog(ip, device_type, self._mappings, total, self, letterbox_fracs=fracs)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._mappings = dlg.get_mappings()
 
@@ -771,16 +1544,75 @@ class AmbilightController(QObject):
     status_message = pyqtSignal(str, bool)  # (message, is_error)
     started = pyqtSignal()
     stopped = pyqtSignal()
+    stats_message = pyqtSignal(str)  # one-line loop timing summary, ~1/s
+    crop_message = pyqtSignal(str)   # black-bar crop in effect (capture thread -> UI)
+    capture_message = pyqtSignal(str)  # capture backend in use, "" when stopped (capture thread -> UI)
 
     def __init__(self):
         super().__init__()
         self.thread = None
         self.stop_event = None
+        self.print_stats = load_show_stats()
+        self._letterbox_lock = threading.Lock()
+        self._letterbox_cfg = load_letterbox()
+        self._letterbox_gen = 0
+        self._applied_fracs = None  # crop fractions in effect while capturing (None = stopped)
+        self._capture_lock = threading.Lock()
+        self._capture_mode = load_capture()
+        self._capture_gen = 0
+        tuning = load_tuning()
+        # Both are read by every device_sender loop iteration
+        self.smoothing = tuning["smoothing"]
+        self.mode = tuning["mode"]
+
+    def set_mode(self, mode):
+        """Change the image mode; running device senders pick it up on their next frame."""
+        self.mode = normalize_mode(mode)
+
+    def set_smoothing(self, level):
+        """Change the smoothing level; running device senders pick it up on their next frame."""
+        self.smoothing = normalize_smoothing(level)
+
+    def set_capture(self, mode):
+        """Change the capture backend preference; a running capture thread reopens with it."""
+        mode = capture.normalize_capture(mode)
+        with self._capture_lock:
+            if mode != self._capture_mode:
+                self._capture_mode = mode
+                self._capture_gen += 1
+
+    def _capture_snapshot(self):
+        with self._capture_lock:
+            return self._capture_gen, self._capture_mode
+
+    def set_letterbox(self, cfg):
+        """Update the black-bar config; a running capture thread applies it on its next frame."""
+        cfg = letterbox.normalize_config(cfg)
+        with self._letterbox_lock:
+            self._letterbox_cfg = cfg
+            self._letterbox_gen += 1
+
+    def _letterbox_snapshot(self):
+        with self._letterbox_lock:
+            return self._letterbox_gen, self._letterbox_cfg
+
+    def _set_applied_fracs(self, fracs):
+        with self._letterbox_lock:
+            self._applied_fracs = fracs
+
+    def applied_letterbox_fracs(self):
+        """Crop fractions the capture thread is applying now (incl. auto), or None if not capturing."""
+        with self._letterbox_lock:
+            return self._applied_fracs
 
     def start(self, config, monitor_index=0):
+        previous = None
         # Stop previous run if active
         if self.thread and self.thread.is_alive():
             self.stop(join=True)
+            if self.thread.is_alive():
+                # Still turning devices off: the new worker waits for it (off the GUI thread)
+                previous = self.thread
 
         if not config:
             self.status_message.emit("No devices configured. Add at least one device.", True)
@@ -789,22 +1621,30 @@ class AmbilightController(QObject):
         self.stop_event = threading.Event()
         self.thread = threading.Thread(
             target=self._worker,
-            args=(config, self.stop_event, monitor_index),
+            args=(config, self.stop_event, monitor_index, previous),
+            name="TapoSync-worker",
             daemon=True
         )
         self.thread.start()
         self.started.emit()
         self.status_message.emit("TapoSync started.", False)
-        print("TapoSync thread started")
+        log.info("TapoSync thread started")
 
     def stop(self, join=False):
+        """Signal the worker to stop; join=True waits at most STOP_JOIN_TIMEOUT_S."""
         if self.stop_event:
             self.stop_event.set()
-        if join and self.thread:
-            self.thread.join()
+        if join and self.thread is not None:
+            self.thread.join(STOP_JOIN_TIMEOUT_S)
+            if self.thread.is_alive():
+                log.info("TapoSync worker still shutting down in the background")
         self.stopped.emit()
         self.status_message.emit("TapoSync stopped.", False)
-        print("TapoSync stopped")
+        log.info("TapoSync stopped")
+
+    def is_busy(self):
+        """True while a worker thread (possibly still turning devices off) is alive."""
+        return self.thread is not None and self.thread.is_alive()
 
     async def _run(self, config, stop_event, monitor_index=0):
         # Reload env in case it changed
@@ -827,6 +1667,8 @@ class AmbilightController(QObject):
 
         # Connect each configured device
         for d in config:
+            if stop_event.is_set():
+                break
             ip = d.get("ip", "")
             typ = d.get("type", "Generic")
             mappings = d.get("mappings", [])
@@ -834,36 +1676,27 @@ class AmbilightController(QObject):
                 continue
 
             try:
-                if typ == "L920":
-                    dev = await client.l920(ip)
-                elif typ == "L930":
-                    dev = await client.l930(ip)
-                elif typ == "L530":
-                    dev = await client.l530(ip)
-                elif typ == "L535":
-                    dev = await client.l535(ip)
-                elif typ == "L630":
-                    dev = await client.l630(ip)
-                else:
-                    dev = await client.generic(ip)
-
-                await dev.on()
+                dev = await asyncio.wait_for(connect_device(client, typ, ip), DEVICE_CONNECT_TIMEOUT_S)
                 total_segments = STRIP_SEGMENTS.get(typ, 0)
                 bulb_edge = d.get("edge", "all")
                 devices.append({
-                    "dev": dev, "type": typ,
+                    "dev": dev, "type": typ, "ip": ip,
                     "mappings": mappings, "total_segments": total_segments,
                     "edge": bulb_edge,
                 })
                 if mappings:
                     n_mapped = sum(m.get("end", 0) - m.get("start", 0) + 1 for m in mappings)
-                    print(f"Connected: {ip} ({typ}, {n_mapped} mapped segments)")
+                    log.info("Connected: %s (%s, %d mapped segments)", ip, typ, n_mapped)
                 else:
-                    print(f"Connected: {ip} ({typ}, edge={bulb_edge})")
+                    log.info("Connected: %s (%s, edge=%s)", ip, typ, bulb_edge)
 
             except Exception as e:
-                print(f"Failed to connect {ip} ({typ}): {e}")
+                log.warning("Failed to connect %s (%s): %s", ip, typ, error_text(e))
                 failed_ips.append(ip)
+
+        if stop_event.is_set():
+            await turn_off_devices(devices)
+            return
 
         if failed_ips and devices:
             msg = (
@@ -880,265 +1713,493 @@ class AmbilightController(QObject):
             self.status_message.emit(msg, True)
             return
 
-        print("TapoSync running with devices:")
+        log.info("TapoSync running with devices:")
         for d in config:
-            print(f" - {d.get('ip', '')} ({d.get('type', '')})")
+            log.info(" - %s (%s)", d.get("ip", ""), d.get("type", ""))
 
-        sct = mss.mss()
-        # monitors[0] is virtual (all combined), [1..n] are physical displays
-        phys_index = monitor_index + 1
-        if phys_index < len(sct.monitors):
-            monitor = sct.monitors[phys_index]
-        else:
-            monitor = sct.monitors[1]  # fallback to primary display
-
-        # Track repeated failures (e.g. if Tapo app takes over or devices drop)
-        consecutive_failures = 0
-        FAILURE_LIMIT = 300  # ~0.3s at 1ms sleep; adjust if needed
-
-        NONE_TYPE = getattr(SegmentEffectType, "None")
-        # Precompute per-segment sampling plan
-        # Each group: (edge, seg_list, reverse)
-        # Each segment gets its own screen slice from the edge
-        strip_plans = {}
-        for entry in devices:
+        # Static per-device plans: strips with mappings get (edge, seg_list, reverse) groups
+        plans = []
+        for idx, entry in enumerate(devices):
+            groups = None
             mappings = entry.get("mappings", [])
-            total_seg = entry.get("total_segments", 50)
-            if not mappings or entry["type"] not in ZONE_DEVICE_TYPES:
-                continue
-            groups = []
-            for m in mappings:
-                start, end = m.get("start", 0), m.get("end", 0)
-                edge = m.get("edge", "bottom")
-                reverse = m.get("reverse", False)
-                segs = list(range(start, end + 1))
-                if segs:
-                    groups.append((edge, segs, reverse))
-            strip_plans[id(entry)] = groups
+            if mappings and entry["type"] in ZONE_DEVICE_TYPES:
+                g = []
+                for m in mappings:
+                    start, end = m.get("start", 0), m.get("end", 0)
+                    segs = list(range(start, end + 1))
+                    if segs:
+                        g.append((m.get("edge", "bottom"), segs, m.get("reverse", False)))
+                groups = tuple(g) or None
+            plans.append(DevicePlan(
+                index=idx,
+                total_segments=entry.get("total_segments", 50),
+                groups=groups,
+                bulb_edge=entry.get("edge", "all"),
+            ))
 
+        stats = LoopStats()
+        tuning = load_tuning()
+        hue_eps, sv_eps, keepalive_s = tuning["hue_eps"], tuning["sv_eps"], tuning["keepalive_s"]
+        gamma, fixed_effect_id = tuning["gamma"], tuning["fixed_effect_id"]
+        hw_transition, transition_ms = tuning["hw_transition"], int(tuning["transition_ms"])
+        debug_env = debug_env_enabled()
+        perf = time.perf_counter
+        bus = LatestFrame()
+
+        capture_thread = threading.Thread(
+            target=self._capture_loop,
+            args=(bus, plans, stats, stop_event, monitor_index, tuning["boost_priority"],
+                  tuple(t * tuning["spread"] for t in SPREAD_TAPS)),
+            name="TapoSync-capture",
+            daemon=True,
+        )
+        capture_thread.start()
+
+        start_time = perf()
+        last_ok = [start_time] * len(devices)  # last successful send (a session refresh doesn't count)
+        warned = [False] * len(devices)        # "not responding" notice shown for this outage
+
+        def build_payload(entry, idx, vals, off, transition=0):
+            """Turn final integer rows (values Nx3, off mask N) into a device coroutine factory.
+
+            transition: ms the strip takes to fade to these colors (only with hw_transition).
+            """
+            dev = entry["dev"]
+            rows = vals.astype(np.intp).tolist()
+            if plans[idx].groups:
+                states = [OFF_STATE if o else (h, sat, v, 0)
+                          for (h, sat, v), o in zip(rows, off.tolist())]
+                if hw_transition:
+                    sequence = [st[:3] for st in states]
+                    effect = (
+                        LightingEffect(
+                            name="TapoSync",
+                            type=LightingEffectType.Static,
+                            is_custom=True,
+                            enabled=True,
+                            brightness=100,
+                            display_colors=sequence[:4],
+                        )
+                        .with_segments(list(range(plans[idx].total_segments)))
+                        .with_sequence(sequence)
+                        .with_expansion_strategy(1)
+                        .with_duration(0)
+                        .with_repeat_times(0)
+                        .with_init_states([])
+                        .with_transition(transition)
+                    )
+                    if fixed_effect_id:
+                        effect = effect.with_id(f"{EFFECT_ID_PREFIX}{idx:012x}")
+                    return lambda: dev.set_lighting_effect(effect)
+                effect = SegmentEffect(
+                    name="TapoSync",
+                    type=SEGMENT_EFFECT_NONE,
+                    is_custom=True,
+                    enabled=True,
+                    brightness=100,
+                    display_colors=states[:4],
+                ).with_segments(list(range(plans[idx].total_segments))).with_states(states)
+                if fixed_effect_id:
+                    # The default is a random id per object, i.e. a "new effect" every frame
+                    effect = effect.with_id(f"{EFFECT_ID_PREFIX}{idx:012x}")
+                return lambda: dev.set_segment_effect(effect)
+            b_hue, b_sat, b_bri = rows[0]
+            # Single combined call: hue + saturation + brightness
+            return lambda: dev.set().hue_saturation(b_hue, b_sat).brightness(b_bri).send(dev)
+
+        async def device_sender(idx):
+            """Send the newest frame to one device; at most one request in flight.
+
+            Frames that don't change the color noticeably are skipped, but the last
+            payload is resent every keepalive_s to keep the session/control alive.
+            """
+            entry = devices[idx]
+            ip = entry["ip"]
+            entry["failures"] = 0  # consecutive failed attempts; only a successful send resets it
+            needs_reconnect = False
+            retry_at = 0.0         # while failing, next attempt not before this
+            seen = -1
+            latest = None       # newest FrameColors received
+            last_sent = None    # (values, off) of the last successful send (None = force)
+            last_sent_at = 0.0
+            smoother = AdaptiveSmoother()
+            seen_jumps = None   # jump counters already handed to the smoother
+            is_strip = bool(plans[idx].groups)
+            blur = None
+            if is_strip:
+                smoother.trail = tuning["trail_s"]
+                mapped = np.zeros(plans[idx].total_segments, dtype=bool)
+                for _, seg_list, _ in plans[idx].groups:
+                    mapped[[k for k in seg_list if 0 <= k < len(mapped)]] = True
+                blur = blur_matrix(mapped, tuning["soft_blur"])
+            soft_smoother = SoftSmoother(tuning["soft_s"], blur)
+            cut_pending = True  # a scene cut not shown yet: the next send must not fade
+            seen_cuts = 0
+            frame_ready = bus.subscribe(asyncio.get_running_loop())
+            while not stop_event.is_set():
+                wait_s = 0.5
+                if latest is not None:
+                    next_due = retry_at if entry["failures"] else last_sent_at + keepalive_s
+                    if (smoother.ramping or soft_smoother.ramping) and not entry["failures"]:
+                        next_due = min(next_due, perf() + RAMP_POLL_S)  # finish the fade
+                    wait_s = max(0.01, min(wait_s, next_due - perf()))
+                # Clear before checking: a publish after the check sets the event again
+                frame_ready.clear()
+                ver, colors = bus.take_newer(seen)
+                if colors is None:
+                    try:
+                        await asyncio.wait_for(frame_ready.wait(), wait_s)
+                    except asyncio.TimeoutError:
+                        pass
+                    ver, colors = bus.take_newer(seen)
+                if ver != seen and colors is not None:
+                    seen = ver
+                    latest = colors
+                    is_new = True
+                elif latest is not None:
+                    colors = latest
+                    is_new = False
+                else:
+                    continue
+
+                if entry["failures"] and perf() < retry_at:
+                    continue
+                if needs_reconnect:
+                    # Full reconnect (new handshake + on), e.g. after the bulb lost power
+                    try:
+                        entry["dev"] = await asyncio.wait_for(
+                            connect_device(client, entry["type"], ip), DEVICE_CONNECT_TIMEOUT_S
+                        )
+                        needs_reconnect = False
+                        log.info("Reconnected: %s", ip)
+                    except Exception as e:
+                        entry["failures"] += 1
+                        retry_at = perf() + DEVICE_RETRY_S
+                        log.debug("Reconnect %s failed: %s", ip, error_text(e))
+                        continue
+
+                # A newer frame may have arrived meanwhile (e.g. during a reconnect): use it
+                ver, newer = bus.take_newer(seen)
+                if newer is not None:
+                    seen, latest, colors, is_new = ver, newer, newer, True
+                rows = device_rows(colors, idx)
+                if rows is None:
+                    continue
+                vals, off = rows
+                eps = (hue_eps, sv_eps)
+                jumps = colors.jump_counts[idx] if colors.jump_counts else None
+                jump = None
+                if jumps is not None and seen_jumps is not None and jumps.shape == seen_jumps.shape:
+                    jump = jumps != seen_jumps
+                seen_jumps = jumps
+                # Only whole-scene cuts skip the strip's fade: an object moving along the
+                # border also makes a few rows jump, and there the fade is what links the steps
+                cuts = colors.cut_counts[idx] if colors.cut_counts else 0
+                if cuts != seen_cuts:
+                    seen_cuts = cuts
+                    cut_pending = new_cut = True
+                else:
+                    new_cut = False
+                soft = self.mode == MODE_SOFT
+                tau = SMOOTHING_TAU[self.smoothing]
+                if not soft:
+                    soft_smoother.reset()
+                if soft:
+                    smoother.reset()
+                    vals = soft_smoother.update(vals, off)
+                    off = soft_smoother.off
+                    # Every step counts here: coarser ones would show up as little jumps
+                    eps = (min(hue_eps, RAMP_HUE_EPS), min(sv_eps, RAMP_SV_EPS))
+                elif tau <= 0.0:
+                    smoother.reset()
+                    vals = vals.astype(np.float64)
+                else:
+                    # Runs at this device's send rate, before the skip filter
+                    smoother.tau = tau * HW_TAU_SCALE if is_strip and hw_transition else tau
+                    vals = smoother.update(vals, off, jump=jump, cut=new_cut)
+                    off = smoother.off
+                    if smoother.ramping:
+                        # Mid-ramp: send the intermediate steps instead of quantizing them
+                        eps = (min(hue_eps, RAMP_HUE_EPS), min(sv_eps, RAMP_SV_EPS))
+                if is_strip:
+                    vals[:, 2] = apply_gamma(vals[:, 2], gamma)
+                vals[:, 0] = np.rint(vals[:, 0]) % 360.0
+                vals[:, 1:3] = np.clip(np.rint(vals[:, 1:3]), 1.0, 100.0)
+                vec = (vals.astype(np.float32), off)
+                keepalive_due = perf() - last_sent_at >= keepalive_s
+                if not keepalive_due and not payload_changed(last_sent, vec, *eps):
+                    if is_new:
+                        stats.add_skip()
+                    continue
+
+                # Smoothing "Off" means no fading at all, not even by the strip
+                transition = transition_ms if soft else 0 if cut_pending or tau <= 0.0 else transition_ms
+                make_request = build_payload(entry, idx, *vec, transition)
+                t0 = perf()
+                age_ms = (t0 - colors.captured_at) * 1000.0
+                try:
+                    await make_request()
+                    stats.add_send(ip, (perf() - t0) * 1000.0, age_ms)
+                    entry["failures"] = 0
+                    cut_pending = False
+                    last_sent = vec
+                    last_sent_at = last_ok[idx] = perf()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    stats.add_send(ip, (perf() - t0) * 1000.0, age_ms, error=True)
+                    last_sent = None
+                    entry["failures"] += 1
+                    # First failure retries on the next frame, then every DEVICE_RETRY_S
+                    retry_at = perf() + (DEVICE_RETRY_S if entry["failures"] > 1 else 0.0)
+                    if entry["failures"] == 1:
+                        log.warning("Device error (%s): %s", ip, error_text(e))
+                    else:
+                        log.debug("Device error (%s, failure %d): %s", ip, entry["failures"], e)
+                    if is_session_error(e):
+                        try:
+                            await entry["dev"].refresh_session()
+                        except Exception as re:
+                            log.debug("Session refresh %s failed: %s", ip, re)
+                            needs_reconnect = True
+                    else:
+                        needs_reconnect = True
+
+        tasks = [asyncio.create_task(device_sender(i)) for i in range(len(devices))]
+        crashed = set()
 
         try:
+            # Supervisor: stats reporting + lost-control detection
             while not stop_event.is_set():
-                frame = sct.grab(monitor)
+                await asyncio.sleep(0.1)
+                now = perf()
 
-                img = np.frombuffer(frame.bgra, dtype=np.uint8).reshape(frame.height, frame.width, 4)
-                rgb = img[..., :3][:, :, ::-1]
-                img_h, img_w = rgb.shape[:2]
-                # 10% edge borders - wide enough to catch real content
-                edge_px = max(1, int(img_h * 0.10))
-                edge_pw = max(1, int(img_w * 0.10))
-
-                # Top/bottom span full width, left/right span full height.
-                # Corners naturally belong to whichever edge the user mapped them to.
-                edge_borders = {
-                    "bottom": rgb[img_h - edge_px:, :],
-                    "top":    rgb[:edge_px, :],
-                    "left":   rgb[:, :edge_pw],
-                    "right":  rgb[:, img_w - edge_pw:],
-                }
-
-                # Downsample edge borders (16x) for speed
-                DARK_THRESH = 40
-                edge_down = {}
-                for ename, border in edge_borders.items():
-                    edge_down[ename] = border[::16, ::16]
-
-                def _seg_color(pixels):
-                    """Dominant color via vectorized HSV, circular hue median.
-                    Returns color only if bright pixels occupy >15% of the area."""
-                    if len(pixels) == 0:
-                        return None
-                    brightness = pixels.max(axis=1)
-                    mask = brightness > DARK_THRESH
-                    bright_frac = mask.sum() / len(pixels)
-                    if bright_frac < 0.15:
-                        return None
-                    bright = pixels[mask] / 255.0
-                    # Vectorized RGB → HSV
-                    maxc = bright.max(axis=1)
-                    minc = bright.min(axis=1)
-                    delta = maxc - minc
-                    v = maxc
-                    s = np.where(maxc > 0, delta / maxc, 0)
-
-                    # Only use pixels with real color (chroma > 0.05)
-                    # Gray/white pixels get random hues from float noise
-                    colorful = delta > 0.05
-                    if colorful.sum() < 3:
-                        # No colorful pixels - return white/gray based on brightness
-                        med_v = float(np.median(v))
-                        return 0, 1, med_v * 100
-
-                    # Hue only from colorful pixels
-                    r, g, b = bright[:, 0], bright[:, 1], bright[:, 2]
-                    h = np.zeros_like(maxc)
-                    mask_r = (maxc == r) & colorful
-                    mask_g = (maxc == g) & colorful & ~mask_r
-                    mask_b = colorful & ~mask_r & ~mask_g
-                    h[mask_r] = ((g[mask_r] - b[mask_r]) / delta[mask_r]) % 6
-                    h[mask_g] = (b[mask_g] - r[mask_g]) / delta[mask_g] + 2
-                    h[mask_b] = (r[mask_b] - g[mask_b]) / delta[mask_b] + 4
-                    h = h / 6.0
-
-                    # Circular mean of hue from colorful pixels only
-                    h_colorful = h[colorful]
-                    hue_rad = h_colorful * 2 * np.pi
-                    med_h = (np.arctan2(np.sin(hue_rad).mean(), np.cos(hue_rad).mean()) / (2 * np.pi)) % 1.0
-                    med_s = float(np.median(s[colorful]))
-                    med_v = float(np.median(v))
-                    med_s = min(1.0, med_s * 1.4)
-                    return med_h * 360, med_s * 100, med_v * 100
-
-                # Per-edge overall HSV (for bulbs)
-                edge_hsv = {}
-                for edge_name, ds in edge_down.items():
-                    if ds.size == 0:
-                        edge_hsv[edge_name] = None
-                        continue
-                    flat = ds.reshape(-1, 3).astype(np.float32)
-                    edge_hsv[edge_name] = _seg_color(flat)
-
-                # Center color for bulbs on "all"
-                center = rgb[edge_px:img_h - edge_px, edge_pw:img_w - edge_pw]
-                cflt = center[::40, ::40].reshape(-1, 3).astype(np.float32)
-                center_color = _seg_color(cflt)
-                if center_color:
-                    hue, sat, bri = int(center_color[0]), int(center_color[1]), int(center_color[2])
-                else:
-                    hue, sat, bri = 0, MIN_SAT, MIN_BRIGHTNESS
-
-                # --- Build commands for all devices ---
-                coros = []
-                for entry in devices:
-                    dev = entry["dev"]
-                    total_seg = entry.get("total_segments", 50)
-                    groups = strip_plans.get(id(entry))
-
-                    if groups and entry["type"] in ZONE_DEVICE_TYPES:
-                        seg_color = {}
-                        for edge, seg_list, reverse in groups:
-                            ds = edge_down.get(edge)
-                            if ds is None or ds.size == 0:
-                                continue
-                            is_horiz = edge in ("top", "bottom")
-                            n = len(seg_list)
-                            edge_len = ds.shape[1] if is_horiz else ds.shape[0]
-
-                            for idx, seg_i in enumerate(seg_list):
-                                if reverse:
-                                    frac0 = (n - 1 - idx) / n
-                                    frac1 = (n - idx) / n
-                                else:
-                                    frac0 = idx / n
-                                    frac1 = (idx + 1) / n
-
-                                if is_horiz:
-                                    c0 = int(frac0 * edge_len)
-                                    c1 = max(c0 + 1, int(frac1 * edge_len))
-                                    sl = ds[:, c0:c1]
-                                else:
-                                    r0 = int(frac0 * edge_len)
-                                    r1 = max(r0 + 1, int(frac1 * edge_len))
-                                    sl = ds[r0:r1, :]
-
-                                flat = sl.reshape(-1, 3).astype(np.float32) if sl.size > 0 else np.empty((0, 3))
-                                color = _seg_color(flat)
-
-                                if color is None:
-                                    new_h, new_s, new_v = 0, 0, 0
-                                else:
-                                    new_h, new_s, new_v = color
-
-                                # No smoothing - display exactly what we detect
-                                if color is None:
-                                    seg_color[seg_i] = (0, 1, 1, 0)
-                                else:
-                                    seg_color[seg_i] = (int(new_h), max(1, int(new_s)), max(1, int(new_v)), 0)
-
-                        if seg_color:
-                            seg_ends = list(range(total_seg))
-                            all_hsva = [
-                                seg_color.get(s, (0, 1, 1, 0))
-                                for s in range(total_seg)
-                            ]
-                            effect = SegmentEffect(
-                                name="TapoSync",
-                                type=NONE_TYPE,
-                                is_custom=True,
-                                enabled=True,
-                                brightness=100,
-                                display_colors=all_hsva[:4],
-                            ).with_segments(seg_ends).with_states(all_hsva)
-                            coros.append(dev.set_segment_effect(effect))
-                    else:
-                        # Bulb: use configured edge or global average
-                        bulb_edge = entry.get("edge", "all")
-                        bulb_color = edge_hsv.get(bulb_edge) if bulb_edge != "all" else None
-                        if bulb_color:
-                            b_hue = int(bulb_color[0])
-                            b_sat = max(MIN_SAT, int(bulb_color[1]))
-                            b_bri = max(MIN_BRIGHTNESS, int(bulb_color[2]))
-                        else:
-                            b_hue, b_sat, b_bri = hue, sat, bri
-
-                        # Single combined call: hue + saturation + brightness
-                        coros.append(
-                            dev.set().hue_saturation(b_hue, b_sat).brightness(b_bri).send(dev)
-                        )
-
-                # --- Send to all devices in parallel ---
-                if coros:
-                    results = await asyncio.gather(*coros, return_exceptions=True)
-                    any_success = any(not isinstance(r, Exception) for r in results)
-                    needs_refresh = False
-                    for r in results:
-                        if isinstance(r, Exception):
-                            err_str = str(r)
-                            if "SessionTimeout" in err_str or "403" in err_str:
-                                needs_refresh = True
-                            else:
-                                print(f"Device error: {r}")
-                    if needs_refresh:
-                        for entry in devices:
-                            try:
-                                await entry["dev"].refresh_session()
-                            except Exception:
-                                pass
-                        any_success = True  # don't count refresh frames as failures
-                else:
-                    any_success = False
-
-                if any_success:
-                    consecutive_failures = 0
-                else:
-                    consecutive_failures += 1
-
-                if consecutive_failures > FAILURE_LIMIT:
+                if all(now - t > ALL_DEVICES_LOST_S for t in last_ok):
                     msg = (
                         "TapoSync lost control of all devices.\n\n"
                         "This usually means:\n"
-                        "• The Tapo mobile app took over control\n"
-                        "• Devices went offline or changed Wi-Fi\n"
-                        "• The network changed (VPN / router reboot)\n\n"
+                        "\u2022 The Tapo mobile app took over control\n"
+                        "\u2022 Devices went offline or changed Wi-Fi\n"
+                        "\u2022 The network changed (VPN / router reboot)\n\n"
                         "You can reopen the control panel from the tray and start TapoSync again."
                     )
+                    log.warning("Lost control of all devices (no successful send for %.0f s)", ALL_DEVICES_LOST_S)
                     self.status_message.emit(msg, True)
                     break
 
-                await asyncio.sleep(0.01)  # ~100 fps cap, device is the bottleneck
+                for idx, entry in enumerate(devices):
+                    down = now - last_ok[idx] > DEVICE_LOST_S
+                    if down and not warned[idx]:
+                        warned[idx] = True
+                        log.warning("Device %s not responding for %.0f s; retrying", entry["ip"], DEVICE_LOST_S)
+                        self.status_message.emit(f"Device {entry['ip']} not responding; retrying\u2026", False)
+                    elif warned[idx] and not down:
+                        warned[idx] = False
+                        log.info("Device %s is responding again", entry["ip"])
+                        self.status_message.emit(f"Device {entry['ip']} reconnected.", False)
+
+                for t in tasks:
+                    if t in crashed or not t.done() or t.cancelled() or t.exception() is None:
+                        continue
+                    crashed.add(t)
+                    exc = t.exception()
+                    log.error("Device task crashed: %s", exc, exc_info=(type(exc), exc, exc.__traceback__))
+
+                line = stats.maybe_report(now)
+                if line is not None:
+                    if self.print_stats or debug_env:
+                        log.info(line)
+                    self.stats_message.emit(line)
 
         finally:
-            for entry in devices:
+            stop_event.set()
+            bus.close()
+            if tasks:
+                _, pending = await asyncio.wait(tasks, timeout=2.0)
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.to_thread(capture_thread.join, 2.0)
+            await turn_off_devices(devices)
+
+    def _capture_loop(self, bus, plans, stats, stop_event, monitor_index=0, boost_thread=False,
+                      spread=()):
+        """Producer thread: capture + compute as fast as allowed, publish newest frame."""
+        if boost_thread:
+            WindowsTweaks.boost_current_thread()
+        perf = time.perf_counter
+        min_period = 1.0 / MAX_CAPTURE_FPS if MAX_CAPTURE_FPS else 0.0
+        idle_sleep = max(0.001, min_period)
+        cap = None               # ScreenCapture in use (created on this thread)
+        cap_gen = None           # capture-preference generation cap was opened for
+        last_img = None          # last frame (valid until the next grab); reused on static screens
+        dxgi_ok = False          # DXGI worked in this run: a later GDI fallback is worth retrying
+        dxgi_retry_at = None
+        dxgi_retry_delay = DXGI_RETRY_SECONDS
+        reported = None          # (backend, is_fallback) last shown in the UI
+        fallback_notified = False
+        sampling = None
+        jumps = JumpTracker()
+        version = 0
+        crop_gen = None          # letterbox config generation the crop was computed for
+        crop_shape = None        # frame shape the crop was computed for
+        crop = letterbox.NO_CROP
+        tracker = None           # LetterboxTracker while the mode is "auto"
+        det_factor = 1           # area-reduction factor of the full frame for auto detection
+
+        def announce(c):
+            nonlocal reported, fallback_notified
+            stats.set_backend(c.name)
+            reason = getattr(c, "fallback_reason", None) if c.name == capture.CAPTURE_GDI else None
+            key = (c.name, reason is not None)
+            if key == reported:
+                return
+            reported = key
+            if c.name == capture.CAPTURE_DXGI:
+                log.info("[capture] using DXGI (%s)", c.output_info)
+                self.capture_message.emit("DXGI capture")
+            elif reason is not None:
+                log.info("[capture] using GDI, DXGI failed: %s", reason)
+                if not fallback_notified:  # once per run (lock screen etc. can repeat it)
+                    fallback_notified = True
+                    self.status_message.emit("Using GDI capture (DXGI not available)", False)
+                self.capture_message.emit("GDI capture, DXGI not available")
+            else:
+                log.info("[capture] using GDI")
+                self.capture_message.emit("GDI capture")
+
+        def close_capture():
+            nonlocal cap, last_img
+            last_img = None
+            if cap is not None:
                 try:
-                    await entry["dev"].off()
-                except Exception:
-                    pass
+                    cap.close()
+                except Exception as e:
+                    log.debug("Closing %s capture failed: %s", cap.name, e)
+            cap = None
 
-    def _worker(self, config, stop_event, monitor_index=0):
+        while not stop_event.is_set():
+            try:
+                gen_c, capture_mode = self._capture_snapshot()
+                if cap is not None and gen_c != cap_gen:
+                    close_capture()
+                    dxgi_ok = False
+                if cap is None:
+                    cap = capture.create_capture(capture_mode, monitor_index)
+                    cap_gen = gen_c
+                    dxgi_retry_at = None
+                    if cap.name == capture.CAPTURE_DXGI:
+                        dxgi_ok = True
+                        dxgi_retry_delay = DXGI_RETRY_SECONDS
+                    elif capture_mode != capture.CAPTURE_GDI and (dxgi_ok or cap.retry_dxgi):
+                        dxgi_retry_at = perf() + dxgi_retry_delay
+                    announce(cap)
+                elif dxgi_retry_at is not None and perf() >= dxgi_retry_at:
+                    # On GDI after a transient DXGI failure (secure desktop, static screen...)
+                    candidate = capture.DxgiCapture(first_frame_timeout=0.5)
+                    try:
+                        candidate.open(monitor_index)
+                    except Exception:
+                        candidate.close()
+                        dxgi_retry_delay = min(dxgi_retry_delay * 2, DXGI_RETRY_MAX_SECONDS)
+                        dxgi_retry_at = perf() + dxgi_retry_delay
+                    else:
+                        close_capture()
+                        cap = candidate
+                        dxgi_ok = True
+                        dxgi_retry_at = None
+                        dxgi_retry_delay = DXGI_RETRY_SECONDS
+                        announce(cap)
+
+                t_loop = perf()
+                # RGB (H, W, 3) uint8. DXGI blocks until the desktop changes: the frame is
+                # taken as soon as it exists instead of at the next poll.
+                img = cap.grab(DXGI_WAIT_MS)
+                t_cap = perf()
+                waited = getattr(cap, "last_wait_s", 0.0)
+                if img is None:
+                    # Static screen: nothing to recompute, unless the black-bar config changed
+                    if last_img is None or self._letterbox_snapshot()[0] == crop_gen:
+                        stats.add_idle()
+                        # Pointer-only updates return at once: don't spin on mouse moves
+                        pause = IDLE_PAUSE_S if cap.name == capture.CAPTURE_DXGI else idle_sleep
+                        stop_event.wait(pause)
+                        continue
+                    img = last_img
+                last_img = img
+
+                img_h, img_w = img.shape[:2]
+                gen, lb_cfg = self._letterbox_snapshot()
+                crop_changed = False
+                if gen != crop_gen or img.shape != crop_shape:
+                    if lb_cfg["mode"] == letterbox.MODE_AUTO:
+                        tracker = letterbox.LetterboxTracker(img_w, img_h)
+                        det_factor = reduction_factor(img_h, img_w)
+                        fracs = tracker.crop_frac
+                    else:
+                        tracker = None
+                        # Presets resolve against the real captured resolution
+                        fracs = letterbox.resolve_fracs(lb_cfg, img_w, img_h)
+                    crop = letterbox.crop_px(fracs, img_w, img_h)
+                    crop_gen, crop_shape = gen, img.shape
+                    crop_changed = True
+                if tracker is not None and tracker.due(t_cap):
+                    # Detection always looks at the full (uncropped) frame, every ~250 ms
+                    small = downsample_area(img, det_factor)
+                    cell = det_factor * det_factor
+                    coverage = (small.shape[0] * cell / img_h, small.shape[1] * cell / img_w)
+                    if tracker.update(small, t_cap, coverage):
+                        new_crop = letterbox.crop_px(tracker.crop_frac, img_w, img_h)
+                        crop_changed = crop_changed or new_crop != crop
+                        crop = new_crop
+                if crop_changed:
+                    applied = letterbox.crop_fracs(crop, img_w, img_h)
+                    self._set_applied_fracs(applied)
+                    self.crop_message.emit(letterbox.describe(applied, lb_cfg["mode"], (img_w, img_h)))
+                if crop != letterbox.NO_CROP:
+                    t, b, l, r = crop
+                    img = img[t:img_h - b, l:img_w - r]
+                if sampling is None or not sampling.matches(img.shape):
+                    sampling = SamplingPlan(img.shape, plans, spread=spread)
+                version += 1
+                colors = jumps.update(sampling.compute(img, version, t_cap))
+                t_comp = perf()
+
+                dropped_prev = bus.publish(colors)
+                stats.add_frame(
+                    (t_cap - t_loop - waited) * 1000.0,   # without the wait for a new frame
+                    (t_comp - t_cap) * 1000.0,
+                    (t_comp - t_loop - waited) * 1000.0,
+                    dropped_prev,
+                )
+
+                remaining = min_period - (perf() - t_loop)
+                if remaining > 0:
+                    stop_event.wait(remaining)
+            except Exception as e:
+                # Resolution change, locked screen, monitor unplugged...: reopen and retry
+                log.warning("Capture error (%s), retrying: %s", cap.name if cap is not None else "open", e)
+                close_capture()
+                stop_event.wait(0.5)
+        self._set_applied_fracs(None)
+        close_capture()
+        self.capture_message.emit("")
+
+    def _worker(self, config, stop_event, monitor_index=0, previous=None):
+        if previous is not None:
+            # Let the previous run finish turning devices off before taking them over
+            previous.join(PREVIOUS_RUN_WAIT_S)
+            if previous.is_alive():
+                log.warning("Previous TapoSync run still shutting down; starting anyway")
+        tweaks = WindowsTweaks.from_tuning(load_tuning())
         try:
-            asyncio.run(self._run(config, stop_event, monitor_index))
+            if not stop_event.is_set():
+                tweaks.apply()
+                asyncio.run(self._run(config, stop_event, monitor_index))
         finally:
-            self.stopped.emit()
+            tweaks.restore()
+            if self.thread is threading.current_thread():  # a newer run owns the UI state otherwise
+                self.stopped.emit()
 
 
 # -----------------------------
@@ -1146,10 +2207,16 @@ class AmbilightController(QObject):
 # -----------------------------
 
 class MainWindow(QWidget):
+    letterbox_changed = pyqtSignal()  # black-bar config changed (keeps tray menu in sync)
+
     def __init__(self, controller: AmbilightController, app_icon: QIcon | None):
         super().__init__()
         self.controller = controller
         self.app_icon = app_icon
+        self._monitor_sizes = []
+        self._running = False
+        self.letterbox_cfg = load_letterbox()
+        self.controller.set_letterbox(self.letterbox_cfg)
 
         self.setObjectName("RootPanel")
         self.setWindowTitle("TapoSync")
@@ -1187,7 +2254,75 @@ class MainWindow(QWidget):
         self._populate_monitors()
         monitor_row.addWidget(monitor_label)
         monitor_row.addWidget(self.monitor_box, 1)
+
+        bars_label = QLabel("Black bars:")
+        bars_label.setStyleSheet("font-weight: bold;")
+        self.letterbox_box = QComboBox()
+        self.letterbox_box.addItems([label for label, _ in LETTERBOX_OPTIONS])
+        self.letterbox_box.setToolTip(
+            "Crop letterbox/pillarbox black bars so the lights follow the real picture edges"
+        )
+        self._sync_letterbox_combo()
+        self.letterbox_box.activated.connect(self._on_letterbox_activated)
+        monitor_row.addWidget(bars_label)
+        monitor_row.addWidget(self.letterbox_box)
         layout.addLayout(monitor_row)
+
+        # Image mode selector
+        mode_row = QHBoxLayout()
+        mode_label = QLabel("Modo:")
+        mode_label.setStyleSheet("font-weight: bold;")
+        self.mode_box = QComboBox()
+        self.mode_box.addItems([label for label, _ in MODE_OPTIONS])
+        self.mode_box.setToolTip(
+            "Películas y videos musicales: los cortes y los movimientos se siguen al instante.\n"
+            "Imágenes suaves: todo cambia despacio, los colores se mezclan y se difuminan."
+        )
+        self.mode_box.setCurrentIndex(MODE_KEYS.index(self.controller.mode))
+        self.mode_box.activated.connect(self._on_mode_activated)
+        mode_row.addWidget(mode_label)
+        mode_row.addWidget(self.mode_box, 1)
+        layout.addLayout(mode_row)
+
+        # Capture backend selector
+        capture_row = QHBoxLayout()
+        capture_label = QLabel("Capture:")
+        capture_label.setStyleSheet("font-weight: bold;")
+        self.capture_box = QComboBox()
+        for label, _ in CAPTURE_OPTIONS:
+            self.capture_box.addItem(label)
+        tooltip = (
+            "Auto: use DXGI and fall back to GDI if it is not available.\n"
+            "DXGI (GPU): faster, low CPU, and also captures fullscreen games.\n"
+            "GDI: compatible mode (slower; exclusive fullscreen games may look black)."
+        )
+        if not capture.dxgi_installed():
+            # bettercam/dxcam missing: only GDI capture is possible
+            self.capture_box.model().item(CAPTURE_MODES.index(capture.CAPTURE_DXGI)).setEnabled(False)
+            tooltip += "\n\nDXGI is disabled: the bettercam package is not installed."
+        self.capture_box.setToolTip(tooltip)
+        self._capture_mode = load_capture()
+        self.capture_box.setCurrentIndex(CAPTURE_MODES.index(self._capture_mode))
+        self.controller.set_capture(self._capture_mode)
+        self.capture_box.activated.connect(self._on_capture_activated)
+        capture_row.addWidget(capture_label)
+        capture_row.addWidget(self.capture_box, 1)
+
+        smoothing_label = QLabel("Smoothing:")
+        smoothing_label.setStyleSheet("font-weight: bold;")
+        self.smoothing_box = QComboBox()
+        self.smoothing_box.addItems([label for label, _ in SMOOTHING_OPTIONS])
+        self.smoothing_box.setToolTip(
+            "Filters small color noise (flicker) without delaying big changes such as scene cuts.\n"
+            "Off: send exactly what is detected. High: strongest filtering of small changes."
+        )
+        self.smoothing_box.setCurrentIndex(SMOOTHING_MODES.index(self.controller.smoothing))
+        self.smoothing_box.activated.connect(self._on_smoothing_activated)
+        capture_row.addWidget(smoothing_label)
+        capture_row.addWidget(self.smoothing_box)
+        self._sync_smoothing_enabled()
+        layout.addLayout(capture_row)
+        self._capture_desc = ""  # backend reported by the running capture thread
 
         self.rows = QVBoxLayout()
         layout.addLayout(self.rows)
@@ -1227,7 +2362,29 @@ class MainWindow(QWidget):
         self.status_label.setStyleSheet("opacity: 0.9;")
         status_row.addWidget(self.status_label)
         status_row.addStretch()
+        self.letterbox_label = QLabel("")
+        self.letterbox_label.setStyleSheet("opacity: 0.9;")
+        status_row.addWidget(self.letterbox_label)
         layout.addLayout(status_row)
+        self._update_letterbox_label()
+        self.monitor_box.currentIndexChanged.connect(self._update_letterbox_label)
+
+        # Loop timing stats (optional)
+        show_stats = load_show_stats()
+        self.controller.print_stats = show_stats
+        self.stats_label = QLabel("")
+        self.stats_label.setStyleSheet(
+            "color: rgba(200, 200, 200, 180); font-family: Consolas, 'Courier New', monospace; font-size: 10px;"
+        )
+        self.stats_label.setWordWrap(True)
+        self.stats_label.setVisible(show_stats)
+        layout.addWidget(self.stats_label)
+
+        self.stats_checkbox = QCheckBox("Mostrar estadísticas")
+        self.stats_checkbox.setStyleSheet("color: white;")
+        self.stats_checkbox.setChecked(show_stats)
+        self.stats_checkbox.toggled.connect(self.on_show_stats_toggled)
+        layout.addWidget(self.stats_checkbox)
 
         # Small footer for open source vibe
         footer = QLabel("TapoSync • Free & open source")
@@ -1239,6 +2396,9 @@ class MainWindow(QWidget):
         self.controller.status_message.connect(self.on_status_message)
         self.controller.started.connect(self.on_started)
         self.controller.stopped.connect(self.on_stopped)
+        self.controller.stats_message.connect(self.on_stats_message)
+        self.controller.crop_message.connect(self.on_crop_message)
+        self.controller.capture_message.connect(self.on_capture_message)
 
     def apply_glass(self):
         # Transparent OS window, single glass card as the main widget
@@ -1260,12 +2420,16 @@ class MainWindow(QWidget):
                 background-color: transparent;
                 color: white;
             }
-            QLineEdit, QComboBox, QSpinBox {
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
                 background-color: rgba(30, 34, 60, 170);
                 border: 1px solid rgba(200, 200, 255, 110);
                 padding: 6px;
                 border-radius: 8px;
                 color: white;
+            }
+            QComboBox:disabled {
+                color: rgba(255, 255, 255, 90);
+                background-color: rgba(60, 60, 75, 70);
             }
             QPushButton {
                 background-color: rgba(80, 120, 200, 190);
@@ -1317,17 +2481,109 @@ class MainWindow(QWidget):
 
             ctypes.windll.user32.SetWindowCompositionAttribute(hwnd, ctypes.byref(data))
         except Exception as e:
-            print("Blur not applied:", e)
+            log.warning("Blur not applied: %s", e)
 
     def _populate_monitors(self):
         self.monitor_box.clear()
-        with mss.mss() as sct:
+        with getattr(mss, "MSS", mss.mss)() as sct:  # mss >= 10 deprecates mss.mss
             # sct.monitors[0] is the virtual screen (all combined)
             # sct.monitors[1..n] are the individual physical monitors
             for i, m in enumerate(sct.monitors[1:], start=1):
+                self._monitor_sizes.append((m["width"], m["height"]))
                 self.monitor_box.addItem(
                     f"Display {i}  ({m['width']}x{m['height']})"
                 )
+
+    # Black bars (letterbox / pillarbox)
+
+    def _current_monitor_size(self):
+        idx = self.monitor_box.currentIndex()
+        if 0 <= idx < len(self._monitor_sizes):
+            return self._monitor_sizes[idx]
+        return 1920, 1080
+
+    def current_letterbox_fracs(self):
+        """Effective bar fractions on the selected display (after the safety clamp).
+        In auto mode this is the crop currently detected by the running capture thread."""
+        if self.letterbox_cfg["mode"] == letterbox.MODE_AUTO:
+            applied = self.controller.applied_letterbox_fracs()
+            return applied if applied is not None else (0.0, 0.0, 0.0, 0.0)
+        w, h = self._current_monitor_size()
+        crop = letterbox.crop_px(letterbox.resolve_fracs(self.letterbox_cfg, w, h), w, h)
+        return letterbox.crop_fracs(crop, w, h)
+
+    def _sync_letterbox_combo(self):
+        mode = self.letterbox_cfg["mode"]
+        idx = LETTERBOX_MODES.index(mode) if mode in LETTERBOX_MODES else 0
+        self.letterbox_box.blockSignals(True)
+        self.letterbox_box.setCurrentIndex(idx)
+        self.letterbox_box.blockSignals(False)
+
+    def _update_letterbox_label(self, *_):
+        # While running, the capture thread reports the crop actually applied (on_crop_message)
+        if self._running:
+            return
+        self.letterbox_label.setText(
+            letterbox.describe(self.current_letterbox_fracs(), self.letterbox_cfg["mode"], detecting=False)
+        )
+
+    def _on_letterbox_activated(self, index):
+        self.choose_letterbox_mode(LETTERBOX_MODES[index])
+
+    def choose_letterbox_mode(self, mode):
+        """Select a black-bar mode (combo or tray). "custom" opens the editor dialog."""
+        cfg = dict(self.letterbox_cfg)
+        if mode == letterbox.MODE_CUSTOM:
+            dlg = LetterboxDialog(self.current_letterbox_fracs(), self)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                self._sync_letterbox_combo()
+                self.letterbox_changed.emit()  # revert tray check marks too
+                return
+            cfg = dlg.get_config()
+        else:
+            cfg["mode"] = mode
+        self._apply_letterbox(cfg)
+
+    def _apply_letterbox(self, cfg):
+        self.letterbox_cfg = letterbox.normalize_config(cfg)
+        self.controller.set_letterbox(self.letterbox_cfg)
+        try:
+            save_letterbox(self.letterbox_cfg)
+        except Exception as e:
+            log.warning("Could not save letterbox: %s", e)
+        self._sync_letterbox_combo()
+        self._update_letterbox_label()
+        self.letterbox_changed.emit()
+
+    def _on_capture_activated(self, index):
+        mode = CAPTURE_MODES[index]
+        self._capture_mode = mode
+        self.controller.set_capture(mode)
+        try:
+            save_capture(mode)
+        except Exception as e:
+            log.warning("Could not save capture mode: %s", e)
+
+    def _sync_smoothing_enabled(self):
+        """The soft mode has its own, fixed smoothing."""
+        self.smoothing_box.setEnabled(self.controller.mode != MODE_SOFT)
+
+    def _on_mode_activated(self, index):
+        mode = MODE_KEYS[index]
+        self.controller.set_mode(mode)
+        self._sync_smoothing_enabled()
+        try:
+            save_mode(mode)
+        except Exception as e:
+            log.warning("Could not save mode: %s", e)
+
+    def _on_smoothing_activated(self, index):
+        level = SMOOTHING_MODES[index]
+        self.controller.set_smoothing(level)
+        try:
+            save_smoothing(level)
+        except Exception as e:
+            log.warning("Could not save smoothing: %s", e)
 
     def add_row(self, ip="", type_name="Generic", mappings=None, edge="all"):
         row = DeviceRow(ip, type_name, mappings, edge)
@@ -1355,12 +2611,11 @@ class MainWindow(QWidget):
                     data.append(d)
 
         monitor_index = self.monitor_box.currentIndex()
-        save_config(data, monitor_index)
+        save_config(data, monitor_index, self.stats_checkbox.isChecked(), self.letterbox_cfg, self._capture_mode)
         self.controller.start(data, monitor_index)
 
     def quit_app(self):
-        self.controller.stop(join=True)
-        QApplication.quit()
+        quit_after_shutdown(self.controller)
 
     def closeEvent(self, event):
         event.ignore()
@@ -1377,12 +2632,44 @@ class MainWindow(QWidget):
         if is_error:
             QMessageBox.warning(self, "TapoSync", msg)
 
+    def _running_status(self):
+        if self._capture_desc:
+            return f"Status: Running ({self._capture_desc})"
+        return "Status: Running"
+
     def on_started(self):
-        self.status_label.setText("Status: Running")
+        self._running = True
+        self._capture_desc = ""
+        self.status_label.setText(self._running_status())
 
     def on_stopped(self):
+        self._running = False
+        self._capture_desc = ""
         if self.status_label.text().startswith("Status: Running"):
             self.status_label.setText("Status: Stopped")
+        self.stats_label.setText("")
+        self._update_letterbox_label()
+
+    def on_capture_message(self, desc: str):
+        self._capture_desc = desc
+        if self._running and desc:
+            self.status_label.setText(self._running_status())
+
+    def on_crop_message(self, text: str):
+        if self._running:
+            self.letterbox_label.setText(text)
+
+    def on_stats_message(self, line: str):
+        if self.stats_checkbox.isChecked():
+            self.stats_label.setText(line)
+
+    def on_show_stats_toggled(self, checked: bool):
+        self.stats_label.setVisible(checked)
+        self.controller.print_stats = checked
+        try:
+            save_show_stats(checked)
+        except Exception as e:
+            log.warning("Could not save show_stats: %s", e)
 
 
 # -----------------------------
@@ -1407,8 +2694,24 @@ class TrayIcon(QSystemTrayIcon):
         menu.addAction("Start TapoSync", self.start_taposync)
         menu.addAction("Stop TapoSync", self.stop_taposync)
         menu.addSeparator()
+
+        bars_menu = menu.addMenu("Black bars")
+        self._letterbox_group = QActionGroup(bars_menu)
+        self._letterbox_group.setExclusive(True)
+        self._letterbox_actions = {}
+        for label, mode in LETTERBOX_OPTIONS:
+            action = bars_menu.addAction(label)
+            action.setCheckable(True)
+            self._letterbox_group.addAction(action)
+            action.triggered.connect(lambda _, m=mode: self.window.choose_letterbox_mode(m))
+            self._letterbox_actions[mode] = action
+        self.window.letterbox_changed.connect(self._sync_letterbox_actions)
+        self._sync_letterbox_actions()
+
+        menu.addSeparator()
         menu.addAction("Quit", self.quit_app)
 
+        self._menu = menu  # keep the menu (and its submenu) alive
         self.setContextMenu(menu)
         self.setToolTip("TapoSync")
 
@@ -1418,6 +2721,11 @@ class TrayIcon(QSystemTrayIcon):
         self.controller.status_message.connect(self.on_status_message)
 
         self.show()
+
+    def _sync_letterbox_actions(self):
+        action = self._letterbox_actions.get(self.window.letterbox_cfg["mode"])
+        if action is not None:
+            action.setChecked(True)
 
     def open_window(self):
         self.window.showNormal()
@@ -1444,8 +2752,7 @@ class TrayIcon(QSystemTrayIcon):
         self.controller.stop()
 
     def quit_app(self):
-        self.controller.stop(join=True)
-        QApplication.quit()
+        quit_after_shutdown(self.controller)
 
     def on_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
@@ -1454,6 +2761,23 @@ class TrayIcon(QSystemTrayIcon):
     def on_status_message(self, msg: str, is_error: bool):
         icon = QSystemTrayIcon.MessageIcon.Critical if is_error else QSystemTrayIcon.MessageIcon.Information
         self.showMessage("TapoSync", msg, icon, 5000)
+
+
+QUIT_MAX_WAIT_S = 6.0  # extra time Quit gives the worker to turn devices off
+
+
+def quit_after_shutdown(controller):
+    """Stop the controller and quit once its worker is done (bounded), without freezing the GUI."""
+    controller.stop(join=True)
+    deadline = time.monotonic() + QUIT_MAX_WAIT_S
+
+    def check():
+        if controller.is_busy() and time.monotonic() < deadline:
+            QTimer.singleShot(100, check)
+        else:
+            QApplication.quit()
+
+    check()
 
 
 # -----------------------------
@@ -1476,12 +2800,13 @@ def load_app_icon():
         icon_path = os.path.join(_asset_base(), "assets", "icon.ico")
         if os.path.exists(icon_path):
             return QIcon(icon_path)
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug("App icon not loaded: %s", e)
     return None
 
 
 if __name__ == "__main__":
+    setup_logging()
     app = QApplication(sys.argv)
 
     app_icon = load_app_icon()

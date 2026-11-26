@@ -1,0 +1,9 @@
+[lint]
+# tools/*.py import the app modules after a sys.path tweak (marked "noqa: E402")
+extend-select = ["E402"]
+extend-ignore = [
+    # Broad "except Exception" is deliberate at device / capture / file boundaries:
+    # the tapo bindings raise plain Exception and one failing device or backend
+    # must never stop the sync loop or the GUI. Those handlers log or report.
+    "BLE001",
+]

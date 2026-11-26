@@ -183,3 +183,7 @@ docs.md
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+# compare_color.py --grab screenshots
+tools/captures/
+# rotated TapoSync logs (taposync.log is covered by *.log)
+taposync.log.*
