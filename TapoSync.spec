@@ -28,8 +28,10 @@ a = Analysis(
     ],
     hiddenimports=[
         # Local modules (imported statically; listed so a refactor to lazy imports can't drop them)
+        'audio',
         'capture',
         'color',
+        'music',
         'letterbox',
         'mss',
         'mss.windows',

@@ -871,8 +871,8 @@ class AdaptiveSmoother:
 # Soft mode: slow images that melt into each other
 # -----------------------------
 
-MODE_VIDEO, MODE_SOFT = "video", "soft"
-MODES = (MODE_VIDEO, MODE_SOFT)
+MODE_VIDEO, MODE_SOFT, MODE_MUSIC = "video", "soft", "music"
+MODES = (MODE_VIDEO, MODE_SOFT, MODE_MUSIC)
 DEFAULT_MODE = MODE_VIDEO
 SOFT_SNAP = 0.4      # percent; closer than this to the target counts as arrived
 

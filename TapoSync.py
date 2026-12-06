@@ -59,8 +59,10 @@ from tapo.requests import (
 
 import capture
 import letterbox
+from audio import AudioEngine
 from color import (
     DEFAULT_MODE,
+    MODE_MUSIC,
     MODE_SOFT,
     MODE_VIDEO,
     MODES,
@@ -81,8 +83,21 @@ from color import (
     normalize_smoothing,
     reduction_factor,
 )
+from music import (
+    DEFAULT_EFFECT,
+    DEFAULT_PALETTE,
+    EFFECT_KEYS,
+    EFFECTS,
+    PALETTE_KEYS,
+    PALETTES,
+    MusicVisualizer,
+    normalize_effect,
+    normalize_palette,
+)
 
 # Newer tapo releases renamed SegmentEffectType.None to NONE
+APP_VERSION = "4.0"
+
 SEGMENT_EFFECT_NONE = getattr(SegmentEffectType, "None", None) or SegmentEffectType.NONE
 
 
@@ -174,6 +189,9 @@ DEFAULT_TUNING = {
     "mode": DEFAULT_MODE,   # "video" | "soft"
     "soft_s": 0.8,          # soft mode: time constant (s) of each of its two filters
     "soft_blur": 1.5,       # soft mode: mixing between neighbouring segments (segments; 0 = off)
+    "music_effect": DEFAULT_EFFECT,    # music mode: one of music.EFFECT_KEYS
+    "music_palette": DEFAULT_PALETTE,  # music mode: one of music.PALETTE_KEYS
+    "music_lead": 0.8,      # music mode: beats are drawn this share of the send time early (0 = off)
     "gamma": 1.4,           # strip brightness curve: 1.0 = linear, higher = darker shadows
     "fixed_effect_id": True,  # reuse one effect id per strip, so frames update it in place
     "trail_s": 0.5,         # strips: a segment left by a moving object fades out over this time (0 = off)
@@ -281,6 +299,12 @@ def load_tuning():
         if key == "mode":
             tuning[key] = normalize_mode(raw.get(key, default))
             continue
+        if key == "music_effect":
+            tuning[key] = normalize_effect(raw.get(key, default))
+            continue
+        if key == "music_palette":
+            tuning[key] = normalize_palette(raw.get(key, default))
+            continue
         if isinstance(default, bool):
             value = raw.get(key, default)
             if isinstance(value, bool):
@@ -299,6 +323,7 @@ def load_tuning():
     tuning["spread"] = min(tuning["spread"], SPREAD_MAX)
     tuning["soft_s"] = min(tuning["soft_s"], SOFT_MAX_S)
     tuning["soft_blur"] = min(tuning["soft_blur"], SOFT_BLUR_MAX)
+    tuning["music_lead"] = min(tuning["music_lead"], 1.5)
     return tuning
 
 
@@ -359,6 +384,13 @@ def save_smoothing(level):
     """Persist only tuning["smoothing"], keeping the other tuning fields and config intact."""
     tuning = dict(_read_tuning_raw() or {})
     tuning["smoothing"] = normalize_smoothing(level)
+    _update_config_key("tuning", tuning)
+
+
+def save_tuning_key(key, value):
+    """Persist one tuning field, keeping the other tuning fields and config intact."""
+    tuning = dict(_read_tuning_raw() or {})
+    tuning[key] = value
     _update_config_key("tuning", tuning)
 
 
@@ -1397,7 +1429,11 @@ SMOOTHING_OPTIONS = [("Off", "off"), ("Low", "low"), ("Medium", "medium"), ("Hig
 SMOOTHING_MODES = [mode for _, mode in SMOOTHING_OPTIONS]
 assert set(SMOOTHING_MODES) == set(SMOOTHING_LEVELS)
 
-MODE_OPTIONS = [("Películas y videos musicales", MODE_VIDEO), ("Imágenes suaves", MODE_SOFT)]
+MODE_OPTIONS = [
+    ("Películas y videos musicales", MODE_VIDEO),
+    ("Imágenes suaves", MODE_SOFT),
+    ("Música: ecualizador gráfico", MODE_MUSIC),
+]
 MODE_KEYS = [mode for _, mode in MODE_OPTIONS]
 assert set(MODE_KEYS) == set(MODES)
 
@@ -1564,6 +1600,14 @@ class AmbilightController(QObject):
         # Both are read by every device_sender loop iteration
         self.smoothing = tuning["smoothing"]
         self.mode = tuning["mode"]
+        self.music_effect = tuning["music_effect"]
+        self.music_palette = tuning["music_palette"]
+
+    def set_music_effect(self, effect):
+        self.music_effect = normalize_effect(effect)
+
+    def set_music_palette(self, palette):
+        self.music_palette = normalize_palette(palette)
 
     def set_mode(self, mode):
         """Change the image mode; running device senders pick it up on their next frame."""
@@ -1754,6 +1798,10 @@ class AmbilightController(QObject):
             daemon=True,
         )
         capture_thread.start()
+        # System sound for the music mode; it opens the sound device only in that mode
+        audio_engine = AudioEngine(lambda: self.mode == MODE_MUSIC and not stop_event.is_set())
+        audio_engine.start()
+        music_lead = tuning["music_lead"]
 
         start_time = perf()
         last_ok = [start_time] * len(devices)  # last successful send (a session refresh doesn't count)
@@ -1833,6 +1881,8 @@ class AmbilightController(QObject):
                     mapped[[k for k in seg_list if 0 <= k < len(mapped)]] = True
                 blur = blur_matrix(mapped, tuning["soft_blur"])
             soft_smoother = SoftSmoother(tuning["soft_s"], blur)
+            visualizer = MusicVisualizer(mapped if is_strip else np.ones(1, dtype=bool))
+            send_s = 0.25       # running average of this device's send time (music lead)
             cut_pending = True  # a scene cut not shown yet: the next send must not fade
             seen_cuts = 0
             frame_ready = bus.subscribe(asyncio.get_running_loop())
@@ -1840,7 +1890,8 @@ class AmbilightController(QObject):
                 wait_s = 0.5
                 if latest is not None:
                     next_due = retry_at if entry["failures"] else last_sent_at + keepalive_s
-                    if (smoother.ramping or soft_smoother.ramping) and not entry["failures"]:
+                    animating = smoother.ramping or soft_smoother.ramping or self.mode == MODE_MUSIC
+                    if animating and not entry["failures"]:
                         next_due = min(next_due, perf() + RAMP_POLL_S)  # finish the fade
                     wait_s = max(0.01, min(wait_s, next_due - perf()))
                 # Clear before checking: a publish after the check sets the event again
@@ -1901,10 +1952,19 @@ class AmbilightController(QObject):
                 else:
                     new_cut = False
                 soft = self.mode == MODE_SOFT
+                music = self.mode == MODE_MUSIC
                 tau = SMOOTHING_TAU[self.smoothing]
                 if not soft:
                     soft_smoother.reset()
-                if soft:
+                if music:
+                    # The effect animates itself: no smoothing, every step is sent
+                    smoother.reset()
+                    visualizer.advance(audio_engine.since(visualizer.last_t))
+                    vals, off = visualizer.render(
+                        self.music_effect, self.music_palette, audio_engine.latest(), perf(),
+                        lead=send_s * music_lead, screen=(vals, off))
+                    eps = (min(hue_eps, RAMP_HUE_EPS), min(sv_eps, RAMP_SV_EPS))
+                elif soft:
                     smoother.reset()
                     vals = soft_smoother.update(vals, off)
                     off = soft_smoother.off
@@ -1933,13 +1993,19 @@ class AmbilightController(QObject):
                     continue
 
                 # Smoothing "Off" means no fading at all, not even by the strip
-                transition = transition_ms if soft else 0 if cut_pending or tau <= 0.0 else transition_ms
+                if music:
+                    transition = 0
+                elif soft:
+                    transition = transition_ms
+                else:
+                    transition = 0 if cut_pending or tau <= 0.0 else transition_ms
                 make_request = build_payload(entry, idx, *vec, transition)
                 t0 = perf()
                 age_ms = (t0 - colors.captured_at) * 1000.0
                 try:
                     await make_request()
                     stats.add_send(ip, (perf() - t0) * 1000.0, age_ms)
+                    send_s = 0.8 * send_s + 0.2 * min(perf() - t0, 1.0)
                     entry["failures"] = 0
                     cut_pending = False
                     last_sent = vec
@@ -2014,6 +2080,7 @@ class AmbilightController(QObject):
         finally:
             stop_event.set()
             bus.close()
+            await asyncio.to_thread(audio_engine.stop, 1.0)
             if tasks:
                 _, pending = await asyncio.wait(tasks, timeout=2.0)
                 for t in pending:
@@ -2276,6 +2343,7 @@ class MainWindow(QWidget):
         self.mode_box.addItems([label for label, _ in MODE_OPTIONS])
         self.mode_box.setToolTip(
             "Películas y videos musicales: los cortes y los movimientos se siguen al instante.\n"
+            "Música: la tira sigue el sonido que se está reproduciendo en la PC (no usa el micrófono).\n"
             "Imágenes suaves: todo cambia despacio, los colores se mezclan y se difuminan."
         )
         self.mode_box.setCurrentIndex(MODE_KEYS.index(self.controller.mode))
@@ -2283,6 +2351,35 @@ class MainWindow(QWidget):
         mode_row.addWidget(mode_label)
         mode_row.addWidget(self.mode_box, 1)
         layout.addLayout(mode_row)
+
+        # Music mode: effect + palette
+        music_row = QHBoxLayout()
+        effect_label = QLabel("Efecto:")
+        effect_label.setStyleSheet("font-weight: bold;")
+        self.effect_box = QComboBox()
+        self.effect_box.addItems([label for label, _ in EFFECTS])
+        self.effect_box.setToolTip(
+            "Ecualizador: una barra por frecuencia, graves en el centro y agudos en las puntas.\n"
+            "Vúmetro: el volumen crece desde el centro y el pico cae con gravedad.\n"
+            "Energía: graves, medios y agudos se abren desde el centro con sus colores.\n"
+            "Ondas: el color de la música viaja desde el centro hacia las puntas.\n"
+            "Pulso: toda la tira destella en cada golpe y cambia de color.\n"
+            "Pantalla al ritmo: los colores de la pantalla, latiendo con la música."
+        )
+        self.effect_box.setCurrentIndex(EFFECT_KEYS.index(self.controller.music_effect))
+        self.effect_box.activated.connect(self._on_effect_activated)
+        palette_label = QLabel("Paleta:")
+        palette_label.setStyleSheet("font-weight: bold;")
+        self.palette_box = QComboBox()
+        self.palette_box.addItems([label for label, _ in PALETTES])
+        self.palette_box.setToolTip("Colores del efecto. «Colores de la pantalla» toma los de la imagen.")
+        self.palette_box.setCurrentIndex(PALETTE_KEYS.index(self.controller.music_palette))
+        self.palette_box.activated.connect(self._on_palette_activated)
+        music_row.addWidget(effect_label)
+        music_row.addWidget(self.effect_box, 1)
+        music_row.addWidget(palette_label)
+        music_row.addWidget(self.palette_box)
+        layout.addLayout(music_row)
 
         # Capture backend selector
         capture_row = QHBoxLayout()
@@ -2343,7 +2440,7 @@ class MainWindow(QWidget):
         creds_btn = QPushButton("Credentials")
         creds_btn.clicked.connect(self.open_credentials)
 
-        start_btn = QPushButton("Save & Start")
+        start_btn = QPushButton("Save && Start")
         start_btn.clicked.connect(self.save_and_start)
 
         quit_btn = QPushButton("Quit")
@@ -2374,20 +2471,20 @@ class MainWindow(QWidget):
         self.controller.print_stats = show_stats
         self.stats_label = QLabel("")
         self.stats_label.setStyleSheet(
-            "color: rgba(200, 200, 200, 180); font-family: Consolas, 'Courier New', monospace; font-size: 10px;"
+            "color: #374151; font-family: Consolas, 'Courier New', monospace; font-size: 10px;"
         )
         self.stats_label.setWordWrap(True)
         self.stats_label.setVisible(show_stats)
         layout.addWidget(self.stats_label)
 
         self.stats_checkbox = QCheckBox("Mostrar estadísticas")
-        self.stats_checkbox.setStyleSheet("color: white;")
+        self.stats_checkbox.setStyleSheet("color: #111827;")
         self.stats_checkbox.setChecked(show_stats)
         self.stats_checkbox.toggled.connect(self.on_show_stats_toggled)
         layout.addWidget(self.stats_checkbox)
 
         # Small footer for open source vibe
-        footer = QLabel("TapoSync • Free & open source")
+        footer = QLabel(f"TapoSync {APP_VERSION} • Free & open source")
         footer.setAlignment(Qt.AlignmentFlag.AlignRight)
         footer.setStyleSheet("opacity: 0.6; font-size: 10px;")
         layout.addWidget(footer)
@@ -2411,45 +2508,56 @@ class MainWindow(QWidget):
 
         # Only style the root panel, not every QWidget
         self.setStyleSheet("""
-            QWidget#RootPanel {
-                background-color: rgba(20, 24, 40, 140);  /* translucent bluish glass */
-                border-radius: 16px;
-                border: 1px solid rgba(200, 200, 255, 60);
-            }
-            QLabel {
+            QLabel, QCheckBox {
                 background-color: transparent;
-                color: white;
+                color: #111827;
             }
             QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-                background-color: rgba(30, 34, 60, 170);
-                border: 1px solid rgba(200, 200, 255, 110);
+                background-color: rgb(255, 255, 255);
+                border: 1px solid rgba(55, 65, 110, 120);
                 padding: 6px;
                 border-radius: 8px;
-                color: white;
+                color: #111827;
+            }
+            QComboBox QAbstractItemView {
+                background-color: white;
+                color: #111827;
+                selection-background-color: #2563eb;
+                selection-color: white;
             }
             QComboBox:disabled {
-                color: rgba(255, 255, 255, 90);
-                background-color: rgba(60, 60, 75, 70);
+                color: rgba(17, 24, 39, 100);
+                background-color: rgba(229, 231, 240, 200);
             }
             QPushButton {
-                background-color: rgba(80, 120, 200, 190);
+                background-color: #2563eb;
                 padding: 8px 14px;
                 border-radius: 8px;
                 color: white;
                 font-weight: bold;
             }
             QPushButton:hover {
-                background-color: rgba(110, 150, 230, 230);
+                background-color: #1d4ed8;
             }
             QMenu {
-                background-color: rgba(20, 24, 40, 230);
-                color: white;
-                border: 1px solid rgba(200, 200, 255, 80);
+                background-color: white;
+                color: #111827;
+                border: 1px solid rgba(55, 65, 110, 120);
             }
             QMenu::item:selected {
-                background-color: rgba(80, 120, 200, 220);
+                background-color: #2563eb;
+                color: white;
             }
         """)
+
+    def paintEvent(self, event):
+        # Light, nearly opaque panel: dark text stays readable over any wallpaper
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(55, 65, 110, 90), 1))
+        painter.setBrush(QBrush(QColor(246, 247, 251, 238)))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
+        painter.end()
 
     def enable_blur(self):
         """Optional: enable Windows blur / acrylic behind the window (best on Win10/11)."""
@@ -2565,8 +2673,27 @@ class MainWindow(QWidget):
             log.warning("Could not save capture mode: %s", e)
 
     def _sync_smoothing_enabled(self):
-        """The soft mode has its own, fixed smoothing."""
-        self.smoothing_box.setEnabled(self.controller.mode != MODE_SOFT)
+        """Soft and music modes have their own motion; effects only apply to music."""
+        self.smoothing_box.setEnabled(self.controller.mode == MODE_VIDEO)
+        music = self.controller.mode == MODE_MUSIC
+        self.effect_box.setEnabled(music)
+        self.palette_box.setEnabled(music)
+
+    def _on_effect_activated(self, index):
+        effect = EFFECT_KEYS[index]
+        self.controller.set_music_effect(effect)
+        try:
+            save_tuning_key("music_effect", effect)
+        except Exception as e:
+            log.warning("Could not save music effect: %s", e)
+
+    def _on_palette_activated(self, index):
+        palette = PALETTE_KEYS[index]
+        self.controller.set_music_palette(palette)
+        try:
+            save_tuning_key("music_palette", palette)
+        except Exception as e:
+            log.warning("Could not save music palette: %s", e)
 
     def _on_mode_activated(self, index):
         mode = MODE_KEYS[index]
