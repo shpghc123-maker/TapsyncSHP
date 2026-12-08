@@ -65,6 +65,7 @@ from color import (
     MODE_MUSIC,
     MODE_SOFT,
     MODE_VIDEO,
+    MODE_XMAS,
     MODES,
     OFF_STATE,
     SMOOTHING_LEVELS,
@@ -94,9 +95,10 @@ from music import (
     normalize_effect,
     normalize_palette,
 )
+from xmas import DEFAULT_SCENE, SCENE_KEYS, SCENES, ChristmasLights, normalize_scene
 
 # Newer tapo releases renamed SegmentEffectType.None to NONE
-APP_VERSION = "4.0"
+APP_VERSION = "5.0"
 
 SEGMENT_EFFECT_NONE = getattr(SegmentEffectType, "None", None) or SegmentEffectType.NONE
 
@@ -190,6 +192,7 @@ DEFAULT_TUNING = {
     "soft_s": 0.8,          # soft mode: time constant (s) of each of its two filters
     "soft_blur": 1.5,       # soft mode: mixing between neighbouring segments (segments; 0 = off)
     "music_effect": DEFAULT_EFFECT,    # music mode: one of music.EFFECT_KEYS
+    "xmas_scene": DEFAULT_SCENE,       # Christmas mode: one of xmas.SCENE_KEYS
     "music_palette": DEFAULT_PALETTE,  # music mode: one of music.PALETTE_KEYS
     "music_lead": 0.8,      # music mode: beats are drawn this share of the send time early (0 = off)
     "gamma": 1.4,           # strip brightness curve: 1.0 = linear, higher = darker shadows
@@ -298,6 +301,9 @@ def load_tuning():
             continue
         if key == "mode":
             tuning[key] = normalize_mode(raw.get(key, default))
+            continue
+        if key == "xmas_scene":
+            tuning[key] = normalize_scene(raw.get(key, default))
             continue
         if key == "music_effect":
             tuning[key] = normalize_effect(raw.get(key, default))
@@ -887,15 +893,22 @@ def ensure_credentials(parent=None):
 # Zone Mapping UI
 # -----------------------------
 
-EDGES = ("bottom", "top", "left", "right")
+# "center" / "vcenter": horizontal / vertical line through the middle of the picture (strips only)
+EDGES = ("bottom", "top", "left", "right", "center", "vcenter")
+EDGE_LABELS = {"bottom": "Bottom", "top": "Top", "left": "Left", "right": "Right",
+               "center": "H Center", "vcenter": "V Center"}
 EDGE_RGB = {
     "bottom": (80, 140, 255),
     "top": (255, 130, 80),
     "left": (255, 220, 80),
     "right": (80, 220, 130),
+    "center": (190, 110, 255),
+    "vcenter": (255, 100, 180),
 }
 # HSV approximations for device preview (hue, sat, val)
-EDGE_HSV = {"bottom": (220, 80, 80), "top": (25, 80, 80), "left": (50, 80, 80), "right": (150, 80, 80)}
+EDGE_HSV = {"bottom": (220, 80, 80), "top": (25, 80, 80), "left": (50, 80, 80), "right": (150, 80, 80),
+            "center": (275, 70, 80), "vcenter": (330, 65, 85)}
+HORIZONTAL_EDGES = ("top", "bottom", "center")
 
 
 class StripSelectWidget(QWidget):
@@ -1069,7 +1082,7 @@ class MonitorPreviewWidget(QWidget):
         font = p.font()
         font.setPointSize(8)
         p.setFont(font)
-        p.drawText(active, Qt.AlignmentFlag.AlignCenter, "Screen")
+        p.drawText(active.adjusted(0, 0, 0, -active.height() / 2 - 8), Qt.AlignmentFlag.AlignCenter, "Screen")
 
         # Group segments by edge and find contiguous runs
         edge_segs = {e: [] for e in EDGES}
@@ -1097,6 +1110,12 @@ class MonitorPreviewWidget(QWidget):
                     p.drawRect(QRectF(mon.right(), mon.top() + f0 * mon.height(), strip_t, (f1 - f0) * mon.height()))
                 elif edge == "left":
                     p.drawRect(QRectF(mon.left() - strip_t, mon.top() + f0 * mon.height(), strip_t, (f1 - f0) * mon.height()))
+                elif edge == "center":
+                    p.drawRect(QRectF(active.left() + f0 * active.width(), active.center().y() - strip_t / 2,
+                                      (f1 - f0) * active.width(), strip_t))
+                elif edge == "vcenter":
+                    p.drawRect(QRectF(active.center().x() - strip_t / 2, active.top() + f0 * active.height(),
+                                      strip_t, (f1 - f0) * active.height()))
 
         # Edge labels
         p.setPen(QColor(200, 200, 255, 120))
@@ -1154,7 +1173,9 @@ class ZoneMappingDialog(QDialog):
             self._monitor.set_bars(letterbox_fracs)
         layout.addWidget(self._monitor)
 
-        strip_label = QLabel("Click & drag to select segments (they light up on the real strip):")
+        strip_label = QLabel("Click & drag to select segments (they light up on the real strip). "
+                             "H Center / V Center = a horizontal / vertical line through the middle "
+                             "of the screen:")
         strip_label.setWordWrap(True)
         layout.addWidget(strip_label)
 
@@ -1167,7 +1188,7 @@ class ZoneMappingDialog(QDialog):
         edge_row = QHBoxLayout()
         edge_row.addWidget(QLabel("Assign to:"))
         for edge in EDGES:
-            btn = QPushButton(edge.capitalize())
+            btn = QPushButton(EDGE_LABELS[edge])
             r, g, b = EDGE_RGB[edge]
             btn.setStyleSheet(f"background-color: rgba({r},{g},{b},200); color: white; font-weight: bold;")
             btn.clicked.connect(lambda _, e=edge: self._assign_edge(e))
@@ -1344,7 +1365,7 @@ class ZoneMappingDialog(QDialog):
         parts = []
         for edge, start, end in groups:
             rng = f"{start}-{end}" if start != end else f"{start}"
-            parts.append(f"{edge.capitalize()}: seg {rng}")
+            parts.append(f"{EDGE_LABELS.get(edge, edge)}: seg {rng}")
         self._summary.setText("\n".join(parts) if parts else "No segments mapped yet")
 
         # Clear old direction buttons
@@ -1358,7 +1379,7 @@ class ZoneMappingDialog(QDialog):
             if start == end:
                 continue  # single segment, no direction needed
             row = QHBoxLayout()
-            is_horiz = edge in ("top", "bottom")
+            is_horiz = edge in HORIZONTAL_EDGES
             rev = self._directions.get((edge, start), False)
 
             if is_horiz:
@@ -1433,6 +1454,7 @@ MODE_OPTIONS = [
     ("Películas y videos musicales", MODE_VIDEO),
     ("Imágenes suaves", MODE_SOFT),
     ("Música: ecualizador gráfico", MODE_MUSIC),
+    ("Navidad", MODE_XMAS),
 ]
 MODE_KEYS = [mode for _, mode in MODE_OPTIONS]
 assert set(MODE_KEYS) == set(MODES)
@@ -1601,7 +1623,11 @@ class AmbilightController(QObject):
         self.smoothing = tuning["smoothing"]
         self.mode = tuning["mode"]
         self.music_effect = tuning["music_effect"]
+        self.xmas_scene = tuning["xmas_scene"]
         self.music_palette = tuning["music_palette"]
+
+    def set_xmas_scene(self, scene):
+        self.xmas_scene = normalize_scene(scene)
 
     def set_music_effect(self, effect):
         self.music_effect = normalize_effect(effect)
@@ -1882,6 +1908,7 @@ class AmbilightController(QObject):
                 blur = blur_matrix(mapped, tuning["soft_blur"])
             soft_smoother = SoftSmoother(tuning["soft_s"], blur)
             visualizer = MusicVisualizer(mapped if is_strip else np.ones(1, dtype=bool))
+            christmas = ChristmasLights(mapped if is_strip else np.ones(1, dtype=bool))
             send_s = 0.25       # running average of this device's send time (music lead)
             cut_pending = True  # a scene cut not shown yet: the next send must not fade
             seen_cuts = 0
@@ -1890,7 +1917,8 @@ class AmbilightController(QObject):
                 wait_s = 0.5
                 if latest is not None:
                     next_due = retry_at if entry["failures"] else last_sent_at + keepalive_s
-                    animating = smoother.ramping or soft_smoother.ramping or self.mode == MODE_MUSIC
+                    animating = (smoother.ramping or soft_smoother.ramping
+                                 or self.mode in (MODE_MUSIC, MODE_XMAS))
                     if animating and not entry["failures"]:
                         next_due = min(next_due, perf() + RAMP_POLL_S)  # finish the fade
                     wait_s = max(0.01, min(wait_s, next_due - perf()))
@@ -1953,10 +1981,16 @@ class AmbilightController(QObject):
                     new_cut = False
                 soft = self.mode == MODE_SOFT
                 music = self.mode == MODE_MUSIC
+                festive = self.mode == MODE_XMAS
                 tau = SMOOTHING_TAU[self.smoothing]
                 if not soft:
                     soft_smoother.reset()
-                if music:
+                if festive:
+                    # Christmas lights: their own animation, independent of the screen
+                    smoother.reset()
+                    vals, off = christmas.render(self.xmas_scene, perf())
+                    eps = (min(hue_eps, RAMP_HUE_EPS), min(sv_eps, RAMP_SV_EPS))
+                elif music:
                     # The effect animates itself: no smoothing, every step is sent
                     smoother.reset()
                     visualizer.advance(audio_engine.since(visualizer.last_t))
@@ -1993,7 +2027,7 @@ class AmbilightController(QObject):
                     continue
 
                 # Smoothing "Off" means no fading at all, not even by the strip
-                if music:
+                if music or festive:
                     transition = 0
                 elif soft:
                     transition = transition_ms
@@ -2344,6 +2378,7 @@ class MainWindow(QWidget):
         self.mode_box.setToolTip(
             "Películas y videos musicales: los cortes y los movimientos se siguen al instante.\n"
             "Música: la tira sigue el sonido que se está reproduciendo en la PC (no usa el micrófono).\n"
+            "Navidad: luces de árbol y escenas navideñas (elegí la escena en «Efecto»).\n"
             "Imágenes suaves: todo cambia despacio, los colores se mezclan y se difuminan."
         )
         self.mode_box.setCurrentIndex(MODE_KEYS.index(self.controller.mode))
@@ -2357,16 +2392,27 @@ class MainWindow(QWidget):
         effect_label = QLabel("Efecto:")
         effect_label.setStyleSheet("font-weight: bold;")
         self.effect_box = QComboBox()
-        self.effect_box.addItems([label for label, _ in EFFECTS])
-        self.effect_box.setToolTip(
+        self._music_tooltip = (
             "Ecualizador: una barra por frecuencia, graves en el centro y agudos en las puntas.\n"
             "Vúmetro: el volumen crece desde el centro y el pico cae con gravedad.\n"
             "Energía: graves, medios y agudos se abren desde el centro con sus colores.\n"
             "Ondas: el color de la música viaja desde el centro hacia las puntas.\n"
+            "Ondas de golpe: cada bombo o aplauso fuerte lanza una onda del centro a las puntas.\n"
             "Pulso: toda la tira destella en cada golpe y cambia de color.\n"
             "Pantalla al ritmo: los colores de la pantalla, latiendo con la música."
         )
-        self.effect_box.setCurrentIndex(EFFECT_KEYS.index(self.controller.music_effect))
+        self._xmas_tooltip = (
+            "Árbol clásico: bombillas grandes de colores, cada una con su brillo cálido.\n"
+            "Luces de hada: blanco cálido que titila al azar, como una guirnalda de hadas.\n"
+            "Destellos rojo y blanco sobre un fondo verde acebo.\n"
+            "Bastón de caramelo: franjas rojas y blancas que se deslizan.\n"
+            "Guirnalda: rojo, blanco y verde que avanzan en cadena.\n"
+            "Nieve: noche azul con copos que brillan y se derriten.\n"
+            "Chimenea: brasas naranjas que crepitan.\n"
+            "Show navideño: todas las escenas, una tras otra."
+        )
+        self._effect_list_mode = None
+        self._fill_effect_box()
         self.effect_box.activated.connect(self._on_effect_activated)
         palette_label = QLabel("Paleta:")
         palette_label.setStyleSheet("font-weight: bold;")
@@ -2672,20 +2718,42 @@ class MainWindow(QWidget):
         except Exception as e:
             log.warning("Could not save capture mode: %s", e)
 
+    def _fill_effect_box(self):
+        """Music effects or Christmas scenes, depending on the mode."""
+        festive = self.controller.mode == MODE_XMAS
+        if self._effect_list_mode == festive:
+            return
+        self._effect_list_mode = festive
+        self.effect_box.clear()
+        if festive:
+            self.effect_box.addItems([label for label, _ in SCENES])
+            self.effect_box.setCurrentIndex(SCENE_KEYS.index(self.controller.xmas_scene))
+            self.effect_box.setToolTip(self._xmas_tooltip)
+        else:
+            self.effect_box.addItems([label for label, _ in EFFECTS])
+            self.effect_box.setCurrentIndex(EFFECT_KEYS.index(self.controller.music_effect))
+            self.effect_box.setToolTip(self._music_tooltip)
+
     def _sync_smoothing_enabled(self):
-        """Soft and music modes have their own motion; effects only apply to music."""
-        self.smoothing_box.setEnabled(self.controller.mode == MODE_VIDEO)
-        music = self.controller.mode == MODE_MUSIC
-        self.effect_box.setEnabled(music)
-        self.palette_box.setEnabled(music)
+        """Soft, music and Christmas modes have their own motion; effects/scenes and
+        palettes only apply where they are used."""
+        mode = self.controller.mode
+        self.smoothing_box.setEnabled(mode == MODE_VIDEO)
+        self._fill_effect_box()
+        self.effect_box.setEnabled(mode in (MODE_MUSIC, MODE_XMAS))
+        self.palette_box.setEnabled(mode == MODE_MUSIC)
 
     def _on_effect_activated(self, index):
-        effect = EFFECT_KEYS[index]
-        self.controller.set_music_effect(effect)
+        if self.controller.mode == MODE_XMAS:
+            key, value = "xmas_scene", SCENE_KEYS[index]
+            self.controller.set_xmas_scene(value)
+        else:
+            key, value = "music_effect", EFFECT_KEYS[index]
+            self.controller.set_music_effect(value)
         try:
-            save_tuning_key("music_effect", effect)
+            save_tuning_key(key, value)
         except Exception as e:
-            log.warning("Could not save music effect: %s", e)
+            log.warning("Could not save %s: %s", key, e)
 
     def _on_palette_activated(self, index):
         palette = PALETTE_KEYS[index]

@@ -229,7 +229,7 @@ class FakeCapture:
         pass
 
 
-def run_sender(tuning, switch_to=None, seconds=4.0):
+def run_sender(tuning, switch_to=None, seconds=6.0):
     dev = FakeDev()
 
     class Client:

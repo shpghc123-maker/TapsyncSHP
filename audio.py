@@ -40,6 +40,10 @@ RISE, FALL = 0.75, 0.18     # per-step smoothing of the displayed band levels (f
 BEAT_MIN_GAP_S = 0.24       # at most ~250 BPM
 BEAT_RATIO = 1.45           # onset when bass flux exceeds this times its recent average
 BPM_MIN, BPM_MAX = 60.0, 200.0
+CLAP_BANDS = slice(8, 14)   # ~0.8-7.5 kHz: claps, snares, hi crashes
+CLAP_RATIO = 2.0            # clap onset: high-band flux this many times its recent average ...
+CLAP_MIN = 0.15             # ... and at least this share of the gain reference
+CLAP_MIN_GAP_S = 0.12
 HISTORY_S = 2.0
 
 
@@ -58,6 +62,9 @@ class AudioFeatures:
     period: float               # beat period in seconds (0 = tempo unknown)
     confidence: float           # 0-1, how regular the recent beats are
     silent: bool
+    hit: str = ""               # "kick" or "clap" when a strong hit starts in this step
+    hits: int = 0               # hits (kicks + claps) so far
+    hit_strength: float = 0.0   # 0-1, how strong this step's hit is
 
 
 SILENT_FEATURES = AudioFeatures(0.0, np.zeros(N_BANDS), 0.0, 0.0, 0.0, 0.0, False, 0, 0.0, 0.0, 0.0, True)
@@ -119,6 +126,10 @@ class MusicAnalyzer:
         self.bands = np.zeros(N_BANDS)
         self.prev_bass = 0.0
         self.flux_avg = 0.0
+        self.prev_hi = 0.0
+        self.hi_avg = 0.0
+        self.last_clap_t = 0.0
+        self.hits = 0
         self.beats = 0
         self.last_beat_t = 0.0
         self.tempo = _Tempo()
@@ -169,6 +180,21 @@ class MusicAnalyzer:
             self.beats += 1
             self.last_beat_t = t
             self.tempo.add(t)
+        # Claps / snares: same idea on the upper-mid bands, a sharper and shorter onset
+        hi_now = float(weighted[CLAP_BANDS].sum())
+        hi_flux = max(0.0, hi_now - self.prev_hi)
+        self.prev_hi = hi_now
+        hit, strength = "", 0.0
+        if beat:
+            hit, strength = "kick", min(1.0, flux / max(4.0 * self.flux_avg, 1e-12))
+        elif (not silent and hi_flux > CLAP_RATIO * self.hi_avg and hi_flux > CLAP_MIN * self.ref
+              and t - self.last_clap_t >= CLAP_MIN_GAP_S and t - self.last_beat_t >= CLAP_MIN_GAP_S):
+            hit, strength = "clap", min(1.0, hi_flux / max(5.0 * self.hi_avg, 1e-12))
+            self.last_clap_t = t
+        if hit:
+            self.hits += 1
+            strength = max(strength, 0.35)
+        self.hi_avg = 0.93 * self.hi_avg + 0.07 * hi_flux
         self.flux_avg = 0.93 * self.flux_avg + 0.07 * flux
         if silent:
             self.tempo.confidence *= 0.98
@@ -179,6 +205,7 @@ class MusicAnalyzer:
             bass=float(b[:4].mean()), mid=float(b[4:10].mean()), treble=float(b[10:].mean()),
             beat=beat, beats=self.beats, last_beat_t=self.last_beat_t,
             period=self.tempo.period, confidence=self.tempo.confidence, silent=silent,
+            hit=hit, hits=self.hits, hit_strength=strength,
         )
 
 

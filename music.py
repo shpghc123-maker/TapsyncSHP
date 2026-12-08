@@ -9,6 +9,9 @@ The effects follow the most used audio-reactive LED designs:
                    (scottlawsonbc/audio-reactive-led-strip "Energy").
 - ``onda``         waves scrolling out from the middle, colored by the dominant
                    frequencies (scottlawsonbc "Scroll").
+- ``golpes``       every strong hit (kick drum, clap, snare) sends a wave of light from
+                   the middle of the strip to both ends, changing color as it travels
+                   (WLED "Ripple Peak" / shockwave style).
 - ``pulso``        the whole strip flashes on every beat and changes color with it
                    (WLED "DJ Light" / "Ripple Peak" style beat effects).
 - ``pantalla``     the screen colors (like the video mode) pumped by the music.
@@ -32,6 +35,7 @@ EFFECTS = (
     ("Vúmetro con gravedad", "vumetro"),
     ("Energía desde el centro", "energia"),
     ("Ondas desde el centro", "onda"),
+    ("Ondas de golpe (bombo y aplauso)", "golpes"),
     ("Pulso al ritmo", "pulso"),
     ("Pantalla al ritmo", "pantalla"),
 )
@@ -63,6 +67,12 @@ BEAT_DECAY_S = 0.28   # how long a beat flash takes to fade (kept above the send
 BEAT_ATTACK_S = 0.06  # the flash starts rising this long before the beat (absorbs send jitter)
 SCROLL_SPEED = 0.9    # "onda": fraction of half the strip travelled per second
 VU_GRAVITY = 1.6      # "vumetro": peak acceleration (strip halves per s²)
+WAVE_SPEED = 1.1      # "golpes": strip halves travelled per second by each wave
+WAVE_WIDTH = 0.13     # "golpes": half-width of the wave front (share of half the strip)
+WAVE_TAIL = 0.22      # "golpes": length of the fading tail behind the front
+WAVE_LIFE_S = 1.3     # "golpes": a wave fades out over this time
+WAVE_COLOR_TRAVEL = 0.35  # "golpes": palette distance a wave's color moves from center to end
+MAX_WAVES = 10
 
 
 def normalize_effect(value):
@@ -134,6 +144,7 @@ class MusicVisualizer:
         self.vu_level = self.vu_peak = self.vu_speed = 0.0
         self.emit = []                                    # "onda": (t, x, y, v) history
         self.palette_shift = 0.0
+        self.waves = []                                   # "golpes": (t, hit number, kind, strength)
 
     # -- state at the audio rate --------------------------------------------------
 
@@ -160,6 +171,10 @@ class MusicVisualizer:
             pos = float((w * np.linspace(0, 1, N_BANDS)).sum() / w.sum())
             self.emit.append((f.t, pos, min(1.0, 0.25 + 0.9 * max(f.bass, f.level * 0.8))))
             self.palette_shift = (self.palette_shift + dt * 0.02) % 1.0
+            if f.hit:
+                self.waves.append((f.t, f.hits, f.hit, f.hit_strength))
+                del self.waves[:-MAX_WAVES]
+        self.waves = [w for w in self.waves if self.last_t - w[0] < WAVE_LIFE_S + 0.5]
         horizon = self.last_t - 1.0 / SCROLL_SPEED - 0.2
         while len(self.emit) > 2 and self.emit[0][0] < horizon:
             self.emit.pop(0)
@@ -216,6 +231,33 @@ class MusicVisualizer:
                 lv = np.interp(now - delay, hist[:, 0], hist[:, 2])
                 h, s = palette_lookup(palette, at, screen_hs)
                 v = 100.0 * lv * (1.0 - 0.35 * self.d)
+        elif effect == "golpes":
+            # Waves are drawn where they will be when the strip changes (now + lead)
+            tw = now + lead
+            acc = np.zeros((m, 2))
+            val = np.zeros(m)
+            for t0, number, kind, strength in self.waves:
+                age = tw - t0
+                if age < 0 or age > WAVE_LIFE_S:
+                    continue
+                r = age * WAVE_SPEED
+                ahead = self.d - r
+                front = np.exp(-(ahead / WAVE_WIDTH) ** 2)
+                tail = np.where(ahead < 0, np.exp(ahead / WAVE_TAIL) * 0.45, 0.0)
+                amp = (0.45 + 0.55 * strength) * np.exp(-age / (WAVE_LIFE_S * 0.6))
+                amp *= np.clip((1.15 - r) / 0.25, 0.0, 1.0)     # fades out past the ends
+                inten = amp * np.maximum(front, tail)
+                base = (number * 0.137 + (0.5 if kind == "clap" else 0.0)) % 1.0
+                hh, ss = palette_lookup(palette, (base + self.d * WAVE_COLOR_TRAVEL) % 1.0, screen_hs)
+                acc += inten[:, None] * _vec(hh, ss)
+                val = np.maximum(val, inten)
+            glow_h, glow_s = palette_lookup(palette, (self.u + self.palette_shift) % 1.0, screen_hs)
+            glow = 3.0 + 8.0 * latest.bass                   # faint bed between hits
+            h, s = _hs(acc / np.maximum(val, 1e-6)[:, None])
+            dark = val < 1e-3
+            h = np.where(dark, glow_h, h)
+            s = np.where(dark, glow_s, s)
+            v = np.maximum(100.0 * np.minimum(val, 1.0), glow)
         elif effect == "pulso":
             phase, beats = beat_phase(latest, now + lead)
             flash = beat_flash(latest, now + lead)

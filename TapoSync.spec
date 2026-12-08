@@ -32,6 +32,7 @@ a = Analysis(
         'capture',
         'color',
         'music',
+        'xmas',
         'letterbox',
         'mss',
         'mss.windows',

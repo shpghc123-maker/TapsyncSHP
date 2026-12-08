@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import itertools
 import os
 import sys
 import time
@@ -42,6 +43,22 @@ def song(seconds, bpm=120.0, tone=440.0, kick=True, gain=0.05, seed=0):
     return x.astype(np.float32)
 
 
+def with_claps(x, times, gain=0.05, seed=1):
+    """Add hand-clap-like bursts (filtered noise, 1-6 kHz) at ``times`` seconds."""
+    rng = np.random.default_rng(seed)
+    n = int(0.06 * RATE)
+    for t in times:
+        burst = rng.normal(0, 1, n)
+        spec = np.fft.rfft(burst)
+        f = np.fft.rfftfreq(n, 1 / RATE)
+        spec[(f < 1000) | (f > 6000)] = 0
+        burst = np.fft.irfft(spec, n) * np.exp(-np.arange(n) / RATE * 60)
+        burst *= gain * 2.0 / np.abs(burst).max()
+        i = int(t * RATE)
+        x[i:i + n] += burst[:len(x) - i].astype(np.float32)
+    return x
+
+
 def analyze(x, chunk=480):
     an = audio.MusicAnalyzer(RATE)
     out = []
@@ -68,6 +85,19 @@ def test_analyzer():
     f = analyze(song(12, 120))[-1]
     ph, beats = audio.beat_phase(f, f.last_beat_t + 2.0 + 0.1)
     check(abs(ph - 0.2) < 0.05 and beats == f.beats + 4, f"beat prediction 2.1 s ahead: phase {ph:.2f}, +{beats - f.beats} beats")
+
+
+def test_hits():
+    print("Hits (kick / clap):")
+    claps = np.arange(0.55, 7.8, 1.0)          # on the off-beats of a 120 BPM kick
+    feats = analyze(with_claps(song(8, 120), claps))
+    kicks = [f.t for f in feats if f.hit == "kick"]
+    got = [f.t for f in feats if f.hit == "clap"]
+    found = sum(any(abs(g - c) < 0.05 for g in got) for c in claps)
+    check(len(kicks) >= 14 and found >= len(claps) - 1 and len(got) <= len(claps) + 1,
+          f"kicks {len(kicks)} and claps {found}/{len(claps)} found ({len(got)} clap hits in total)")
+    steady = analyze(song(4, tone=440, kick=False))
+    check(sum(bool(f.hit) for f in steady) <= 1, "a steady tone is not a hit")
 
 
 def run_effect(effect, palette, x, mapped=None, lead=0.0, render_every=0.27):
@@ -120,6 +150,27 @@ def test_effects():
     on = vis.render("pulso", "neon", f, f.t, lead=lead)[0][:, 2].mean()
     mid = vis.render("pulso", "neon", f, f.t, lead=lead + period / 2)[0][:, 2].mean()
     check(on > 85 and mid < on - 30, f"pulse lands on the predicted beat ({on:.0f} on the beat, {mid:.0f} between beats)")
+
+    # Hit waves: leave the middle and travel to both ends, symmetric, color changing
+    x = np.r_[song(1, 120, kick=False), with_claps(np.zeros(RATE * 2, np.float32), [0.2])]
+    feats = analyze(x)
+    hit_t = next(f.t for f in feats if f.hit == "clap")
+    vis = music.MusicVisualizer(np.ones(43, bool))
+    vis.advance(feats)
+    peaks, hues = [], []
+    for dt in (0.05, 0.25, 0.5, 0.75):
+        out = vis.render("golpes", "arcoiris", feats[-1], hit_t + dt)[0]
+        v = out[:, 2]
+        left, right = int(np.argmax(v[:21])), int(np.argmax(v[22:])) + 22
+        peaks.append((left, right, round(v.max())))
+        hues.append(out[right, 0])
+    sym = all(abs((21 - lft) - (rgt - 21)) <= 1 for lft, rgt, _ in peaks)
+    outward = all(a[0] > b[0] and a[1] < b[1] for a, b in itertools.pairwise(peaks))
+    check(sym and outward and peaks[0][2] > 60,
+          f"a hit sends two waves from the middle to the ends: {[(lft, rgt) for lft, rgt, _ in peaks]}")
+    check(np.ptp(hues) > 20, f"the wave changes color as it travels (hue {np.round(hues).astype(int).tolist()})")
+    later = vis.render("golpes", "arcoiris", feats[-1], hit_t + 2.0)[0][:, 2]
+    check(later.max() < 15, f"the wave is gone after it reaches the ends ({later.max():.0f})")
 
     vis = music.MusicVisualizer(np.ones(43, bool))
     feats = analyze(np.r_[song(2, 120), np.zeros(RATE * 3, np.float32)])
@@ -243,6 +294,7 @@ def test_sender():
 
 if __name__ == "__main__":
     test_analyzer()
+    test_hits()
     test_effects()
     test_engine()
     test_sender()

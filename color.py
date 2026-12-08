@@ -419,6 +419,9 @@ class SamplingPlan:
     """
 
     EDGE_NAMES = ("bottom", "top", "left", "right")
+    # Strips can also map a horizontal ("center") and a vertical ("vcenter") line through
+    # the middle of the picture
+    STRIP_EDGES = EDGE_NAMES + ("center", "vcenter")
 
     def __init__(self, frame_shape, device_plans, downsample=DOWNSAMPLE, spatial=SPATIAL_BLEND,
                  overlap=SEG_OVERLAP, spread=()):
@@ -441,10 +444,12 @@ class SamplingPlan:
             "top":    (0, 0, ep, rw, 0),
             "left":   (0, 0, rh, ew, 1),
             "right":  (0, rw - ew, rh, ew, 1),
+            "center": (max(0, (rh - ep) // 2), 0, ep, rw, 0),
+            "vcenter": (0, max(0, (rw - ew) // 2), rh, ew, 1),
         }
         self._edge_axis = {e: r[4] for e, r in edge_rects.items()}
         self.edge_down_shapes = {e: (r[2], r[3], 3) for e, r in edge_rects.items()}
-        edge_len = {"bottom": rw, "top": rw, "left": rh, "right": rh}
+        edge_len = {"bottom": rw, "top": rw, "left": rh, "right": rh, "center": rw, "vcenter": rh}
 
         valid_groups = [
             [(edge, seg_list, reverse) for edge, seg_list, reverse in (plan.groups or ())
@@ -454,7 +459,8 @@ class SamplingPlan:
         # Borders/center as whole regions are only needed by bulbs; strip-only setups skip them.
         self._need_whole = any(not p.groups for p in self.device_plans)
         used = {edge for groups in valid_groups for edge, _, _ in groups}
-        self._edges_used = tuple(e for e in self.EDGE_NAMES if self._need_whole or e in used)
+        self._edges_used = tuple(e for e in self.STRIP_EDGES
+                                 if e in used or (self._need_whole and e in self.EDGE_NAMES))
 
         offset = 0
         self._tiles = {}
@@ -470,8 +476,8 @@ class SamplingPlan:
             else:
                 cr0, cc0, ch, cw = 0, 0, rh, rw
             k = CENTER_EVERY
-            self._tiles["center"] = _Tile(cr0, cc0, -(-ch // k), -(-cw // k), k, offset)
-            offset += self._tiles["center"].size
+            self._tiles["_inner"] = _Tile(cr0, cc0, -(-ch // k), -(-cw // k), k, offset)
+            offset += self._tiles["_inner"].size
         self._buf = np.zeros((offset, 3), dtype=np.float32)
         self._tile_bufs = [(t, t.view(self._buf)) for t in self._tiles.values()]
         sentinel = offset
@@ -481,7 +487,7 @@ class SamplingPlan:
         self._whole = None
         whole_counts = []
         if self._need_whole:
-            names = self.EDGE_NAMES + ("center",)
+            names = self.EDGE_NAMES + ("_inner",)
             self._whole = _Batch.from_lists([_median_subset(self._tiles[n].cells()) for n in names], sentinel)
             whole_counts = [self._tiles[n].size for n in names]
 
@@ -534,7 +540,7 @@ class SamplingPlan:
         parts = []
         if self._need_whole:
             parts += [np.stack([edge_vec[e].sum(axis=0) for e in self.EDGE_NAMES]),
-                      self._tiles["center"].view(feats).sum(axis=(0, 1))[None, :]]
+                      self._tiles["_inner"].view(feats).sum(axis=(0, 1))[None, :]]
         parts += [weights @ edge_vec[e] for e, weights in self._groups]
         if not parts:
             return self._frame_colors(version, captured_at, {}, None, None)
@@ -871,8 +877,8 @@ class AdaptiveSmoother:
 # Soft mode: slow images that melt into each other
 # -----------------------------
 
-MODE_VIDEO, MODE_SOFT, MODE_MUSIC = "video", "soft", "music"
-MODES = (MODE_VIDEO, MODE_SOFT, MODE_MUSIC)
+MODE_VIDEO, MODE_SOFT, MODE_MUSIC, MODE_XMAS = "video", "soft", "music", "xmas"
+MODES = (MODE_VIDEO, MODE_SOFT, MODE_MUSIC, MODE_XMAS)
 DEFAULT_MODE = MODE_VIDEO
 SOFT_SNAP = 0.4      # percent; closer than this to the target counts as arrived
 
