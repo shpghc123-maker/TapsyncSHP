@@ -58,6 +58,8 @@ No installation. No admin privileges. No Python.
 
 **Center lines:** besides the four screen borders, strip segments can be mapped to **H Center** (a horizontal line through the middle of the picture, `"center"` in the config) or **V Center** (a vertical one, `"vcenter"`), in Map Zones.
 
+**12 vertical columns:** for a strip laid out as vertical lines across a wall (down, fold, up, fold, down…), Map Zones can map segments to **Col 1**–**Col 12** (`"col1"`…`"col12"`, left to right; each samples a full-height band 1/12 of the picture wide). **Zigzag ×12** splits the selected segments, or the whole strip, into 12 equal columns with alternating direction (pick the side where the strip starts — right by default — and whether its first column goes down or up); **⇆ Mirror** swaps the column order of a mapping already made (Col 1 ↔ Col 12…); single columns can be fixed by hand with the column list and **Assign**.
+
 **Zone profiles:** Map Zones can keep several named mappings. **Save as…** stores the current one, picking it in **Profile** loads it (a profile made for another strip model is trimmed to this strip's segments) and **Delete** removes it. They are saved right away under `"zone_profiles"` in `tapo_devices.json`.
 
 **Modo:** *Películas y videos musicales* follows cuts and motion at once; *Imágenes suaves* is for slow pictures: every change (cuts included) melts in slowly and neighbouring segments mix. The soft mode has its own smoothing, so the **Smoothing** selector is disabled there.

@@ -65,6 +65,8 @@ import capture
 import letterbox
 from audio import AudioEngine
 from color import (
+    COLUMN_COUNT,
+    COLUMN_EDGES,
     DEFAULT_MODE,
     MODE_MUSIC,
     MODE_SOFT,
@@ -102,7 +104,7 @@ from music import (
 from xmas import DEFAULT_SCENE, SCENE_KEYS, SCENES, ChristmasLights, normalize_scene
 
 # Newer tapo releases renamed SegmentEffectType.None to NONE
-APP_VERSION = "5.1"
+APP_VERSION = "5.2"
 
 SEGMENT_EFFECT_NONE = getattr(SegmentEffectType, "None", None) or SegmentEffectType.NONE
 
@@ -939,9 +941,12 @@ def ensure_credentials(parent=None):
 # -----------------------------
 
 # "center" / "vcenter": horizontal / vertical line through the middle of the picture (strips only)
-EDGES = ("bottom", "top", "left", "right", "center", "vcenter")
+# "col1".."col12": vertical columns across the picture, for a strip zigzagging up and down a wall
+BORDER_EDGES = ("bottom", "top", "left", "right", "center", "vcenter")
+EDGES = BORDER_EDGES + COLUMN_EDGES
 EDGE_LABELS = {"bottom": "Bottom", "top": "Top", "left": "Left", "right": "Right",
-               "center": "H Center", "vcenter": "V Center"}
+               "center": "H Center", "vcenter": "V Center",
+               **{e: f"Col {i}" for i, e in enumerate(COLUMN_EDGES, 1)}}
 EDGE_RGB = {
     "bottom": (80, 140, 255),
     "top": (255, 130, 80),
@@ -953,7 +958,36 @@ EDGE_RGB = {
 # HSV approximations for device preview (hue, sat, val)
 EDGE_HSV = {"bottom": (220, 80, 80), "top": (25, 80, 80), "left": (50, 80, 80), "right": (150, 80, 80),
             "center": (275, 70, 80), "vcenter": (330, 65, 85)}
+# Columns: a rainbow from red (col 1, left) to violet (col 12, right)
+for _i, _e in enumerate(COLUMN_EDGES):
+    _hue = round(_i * 300 / max(1, COLUMN_COUNT - 1))
+    _c = QColor.fromHsv(_hue % 360, 150, 235)
+    EDGE_RGB[_e] = (_c.red(), _c.green(), _c.blue())
+    EDGE_HSV[_e] = (_hue % 360, 85, 80)
 HORIZONTAL_EDGES = ("top", "bottom", "center")
+
+
+def zigzag_columns(segments, n_columns=COLUMN_COUNT, first_down=True, from_right=False):
+    """Split consecutive strip segments into n_columns equal runs, left to right
+    (right to left when from_right: the strip starts at the right of the screen).
+
+    The strip runs down its first column, turns, runs up the next one and so on; returns
+    (edge, segment list, reverse) per column. "reverse" = the run goes bottom -> top.
+    Leftover segments (when the count does not divide evenly) go to the first columns.
+    """
+    segments = sorted(segments)
+    n = len(segments)
+    n_columns = min(n_columns, n)
+    out = []
+    pos = 0
+    for i in range(n_columns):
+        size = n // n_columns + (1 if i < n % n_columns else 0)
+        run = segments[pos:pos + size]
+        pos += size
+        going_down = (i % 2 == 0) == first_down
+        edge = COLUMN_EDGES[-1 - i] if from_right else COLUMN_EDGES[i]
+        out.append((edge, run, not going_down))
+    return out
 
 
 class StripSelectWidget(QWidget):
@@ -1032,7 +1066,7 @@ class StripSelectWidget(QWidget):
             edge = self._assignments.get(self._hover)
             label = f"{self._hover}"
             if edge:
-                label += f" ({edge})"
+                label += f" ({EDGE_LABELS.get(edge, edge)})"
             p.drawText(int(hx), int(4 + bar_h + 11), label)
 
         p.end()
@@ -1161,6 +1195,12 @@ class MonitorPreviewWidget(QWidget):
                 elif edge == "vcenter":
                     p.drawRect(QRectF(active.center().x() - strip_t / 2, active.top() + f0 * active.height(),
                                       strip_t, (f1 - f0) * active.height()))
+                elif edge in COLUMN_EDGES:
+                    # Middle of the column's band; drawn top (first segment) -> bottom
+                    col_x = active.left() + (COLUMN_EDGES.index(edge) + 0.5) / COLUMN_COUNT * active.width()
+                    col_w = min(strip_t, active.width() / COLUMN_COUNT * 0.6)
+                    p.drawRect(QRectF(col_x - col_w / 2, active.top() + f0 * active.height(),
+                                      col_w, (f1 - f0) * active.height()))
 
         # Edge labels
         p.setPen(QColor(200, 200, 255, 120))
@@ -1246,7 +1286,7 @@ class ZoneMappingDialog(QDialog):
         # Assign buttons
         edge_row = QHBoxLayout()
         edge_row.addWidget(QLabel("Assign to:"))
-        for edge in EDGES:
+        for edge in BORDER_EDGES:
             btn = QPushButton(EDGE_LABELS[edge])
             r, g, b = EDGE_RGB[edge]
             btn.setStyleSheet(f"background-color: rgba({r},{g},{b},200); color: white; font-weight: bold;")
@@ -1256,6 +1296,41 @@ class ZoneMappingDialog(QDialog):
         clear_btn.clicked.connect(self._clear_selected)
         edge_row.addWidget(clear_btn)
         layout.addLayout(edge_row)
+
+        # Vertical columns (strip zigzagging down and up a wall)
+        col_row = QHBoxLayout()
+        col_row.addWidget(QLabel(f"{COLUMN_COUNT} columns:"))
+        self._col_box = QComboBox()
+        for i, edge in enumerate(COLUMN_EDGES):
+            self._col_box.addItem(EDGE_LABELS[edge], edge)
+            self._col_box.setItemData(i, QColor(*EDGE_RGB[edge]), Qt.ItemDataRole.DecorationRole)
+        self._col_box.setToolTip(f"Column 1 = left of the screen, {COLUMN_COUNT} = right")
+        col_row.addWidget(self._col_box)
+        col_assign_btn = QPushButton("Assign")
+        col_assign_btn.setToolTip("Assign the selected segments to this column")
+        col_assign_btn.clicked.connect(lambda: self._assign_edge(self._col_box.currentData()))
+        col_row.addWidget(col_assign_btn)
+        col_row.addSpacing(12)
+        zig_btn = QPushButton(f"Zigzag ×{COLUMN_COUNT}")
+        zig_btn.setToolTip(f"Split the selected segments (or the whole strip) into {COLUMN_COUNT} equal "
+                           "columns, left to right, alternating down / up")
+        zig_btn.clicked.connect(self._zigzag)
+        col_row.addWidget(zig_btn)
+        self._zig_side = QComboBox()
+        self._zig_side.addItems(["starts right", "starts left"])
+        self._zig_side.setToolTip("Side of the screen where the strip (its first segment) starts")
+        col_row.addWidget(self._zig_side)
+        self._zig_dir = QComboBox()
+        self._zig_dir.addItems(["1st goes ↓", "1st goes ↑"])
+        self._zig_dir.setToolTip("Direction of the strip in its first column (from its first segment)")
+        col_row.addWidget(self._zig_dir)
+        mirror_btn = QPushButton("⇆ Mirror")
+        mirror_btn.setToolTip(f"Swap the column order of the current mapping: Col 1 ↔ Col {COLUMN_COUNT}, "
+                              f"Col 2 ↔ Col {COLUMN_COUNT - 1}…")
+        mirror_btn.clicked.connect(self._mirror_columns)
+        col_row.addWidget(mirror_btn)
+        col_row.addStretch(1)
+        layout.addLayout(col_row)
 
         # Mapped groups (edge, range, direction + Flip), compact and scrollable so the
         # buttons below never get pushed off the window however many groups there are
@@ -1472,6 +1547,52 @@ class ZoneMappingDialog(QDialog):
         self._refresh_ui()
         self._all_off()
 
+    def _zigzag(self):
+        """Lay the selected segments (or all) out as COLUMN_COUNT vertical columns that alternate
+        down / up, replacing whatever those segments were mapped to."""
+        selected = self._strip.get_selected()
+        segments = selected or list(range(self._total))
+        if len(segments) < COLUMN_COUNT:
+            QMessageBox.information(self, "Zigzag",
+                                    f"Select at least {COLUMN_COUNT} segments (one per column).")
+            return
+        if not selected and self._assignments and QMessageBox.question(
+                self, "Zigzag",
+                f"Map the whole strip ({self._total} segments) as {COLUMN_COUNT} columns?\n"
+                "This replaces the current mapping.") != QMessageBox.StandardButton.Yes:
+            return
+        if not selected:
+            self._assignments.clear()
+            self._directions.clear()
+        first_down = self._zig_dir.currentIndex() == 0
+        from_right = self._zig_side.currentIndex() == 0
+        for edge, run, reverse in zigzag_columns(segments, COLUMN_COUNT, first_down, from_right):
+            # A column replaces any earlier mapping to it
+            for s in [s for s, e in self._assignments.items() if e == edge]:
+                del self._assignments[s]
+            for s in run:
+                self._assignments[s] = edge
+            for e, start, _end in self._get_groups():
+                if e == edge:
+                    self._directions[(e, start)] = reverse
+        self._strip.set_assignments(self._assignments)
+        self._strip.clear_selection()
+        self._refresh_ui()
+        self._preview_all()
+
+    def _mirror_columns(self):
+        """Col 1 <-> Col 12, Col 2 <-> Col 11...: the same runs, on the other side of the screen.
+        Each run keeps its direction (the strip still goes down / up the same way there)."""
+        mirror = dict(zip(COLUMN_EDGES, reversed(COLUMN_EDGES)))
+        if not any(e in mirror for e in self._assignments.values()):
+            QMessageBox.information(self, "Mirror", "No segments are mapped to columns yet.")
+            return
+        self._assignments = {s: mirror.get(e, e) for s, e in self._assignments.items()}
+        self._directions = {(mirror.get(e, e), s): rev for (e, s), rev in self._directions.items()}
+        self._strip.set_assignments(self._assignments)
+        self._refresh_ui()
+        self._preview_all()
+
     def _clear_selected(self):
         selected = self._strip.get_selected()
         if not selected:
@@ -1526,8 +1647,8 @@ class ZoneMappingDialog(QDialog):
             empty.setStyleSheet("font-size: 11px;")
             grid.addWidget(empty, 0, 0)
 
-        # One short entry per group, two per row: "■ Bottom 0–12  L→R [⇄]"
-        cols = 2
+        # One short entry per group, three per row: "■ Bottom 0–12  L→R [⇄]"
+        cols = 3
         for i, (edge, start, end) in enumerate(groups):
             r, c = divmod(i, cols)
             red, green, blue = EDGE_RGB[edge]
@@ -1558,8 +1679,9 @@ class ZoneMappingDialog(QDialog):
 
             btn.clicked.connect(_flip)
             grid.addWidget(btn, r, c * 3 + 1)
-        # Spacer column between the two entries of a row
-        grid.setColumnMinimumWidth(2, 16)
+        # Spacer columns between the entries of a row
+        for c in range(cols - 1):
+            grid.setColumnMinimumWidth(c * 3 + 2, 16)
         grid.setColumnStretch(cols * 3, 1)
 
         # Show at most ~4 rows, scroll for the rest

@@ -3,8 +3,8 @@
 # Keep filevers/prodvers and the FileVersion/ProductVersion strings in sync on each release.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(5, 1, 0, 0),
-    prodvers=(5, 1, 0, 0),
+    filevers=(5, 2, 0, 0),
+    prodvers=(5, 2, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -19,12 +19,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'TapoSync contributors'),
           StringStruct('FileDescription', 'TapoSync - screen-reactive lighting for Tapo devices'),
-          StringStruct('FileVersion', '5.1.0.0'),
+          StringStruct('FileVersion', '5.2.0.0'),
           StringStruct('InternalName', 'TapoSync'),
           StringStruct('LegalCopyright', 'Licensed under the GNU General Public License v3.0 (GPL-3.0)'),
           StringStruct('OriginalFilename', 'TapoSync.exe'),
           StringStruct('ProductName', 'TapoSync'),
-          StringStruct('ProductVersion', '5.1.0.0'),
+          StringStruct('ProductVersion', '5.2.0.0'),
           StringStruct('Comments', 'Free and open source software, GPL-3.0')
         ]
       )

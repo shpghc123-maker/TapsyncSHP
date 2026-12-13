@@ -61,6 +61,11 @@ SPREAD_TAPS = (0.35, 0.12)
 
 OFF_STATE = (0, 1, 1, 0)
 
+# Vertical columns: the picture split into this many equal vertical bands ("col1" = leftmost),
+# for a strip laid out as vertical lines that zigzag down and up across a wall
+COLUMN_COUNT = 12
+COLUMN_EDGES = tuple(f"col{i}" for i in range(1, COLUMN_COUNT + 1))
+
 _TWO_PI = 2.0 * np.pi
 _EPS = 1e-6
 
@@ -420,8 +425,9 @@ class SamplingPlan:
 
     EDGE_NAMES = ("bottom", "top", "left", "right")
     # Strips can also map a horizontal ("center") and a vertical ("vcenter") line through
-    # the middle of the picture
-    STRIP_EDGES = EDGE_NAMES + ("center", "vcenter")
+    # the middle of the picture, and the vertical columns "col1".."col12" (each a full-height
+    # band 1/COLUMN_COUNT of the width wide)
+    STRIP_EDGES = EDGE_NAMES + ("center", "vcenter") + COLUMN_EDGES
 
     def __init__(self, frame_shape, device_plans, downsample=DOWNSAMPLE, spatial=SPATIAL_BLEND,
                  overlap=SEG_OVERLAP, spread=()):
@@ -447,9 +453,14 @@ class SamplingPlan:
             "center": (max(0, (rh - ep) // 2), 0, ep, rw, 0),
             "vcenter": (0, max(0, (rw - ew) // 2), rh, ew, 1),
         }
+        edge_len = {"bottom": rw, "top": rw, "left": rh, "right": rh, "center": rw, "vcenter": rh}
+        for i, e in enumerate(COLUMN_EDGES):
+            c0 = min(rw - 1, round(i * rw / COLUMN_COUNT))
+            c1 = max(c0 + 1, round((i + 1) * rw / COLUMN_COUNT))
+            edge_rects[e] = (0, c0, rh, c1 - c0, 1)
+            edge_len[e] = rh
         self._edge_axis = {e: r[4] for e, r in edge_rects.items()}
         self.edge_down_shapes = {e: (r[2], r[3], 3) for e, r in edge_rects.items()}
-        edge_len = {"bottom": rw, "top": rw, "left": rh, "right": rh, "center": rw, "vcenter": rh}
 
         valid_groups = [
             [(edge, seg_list, reverse) for edge, seg_list, reverse in (plan.groups or ())
