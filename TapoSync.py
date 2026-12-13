@@ -38,12 +38,16 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QStyle,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -98,7 +102,7 @@ from music import (
 from xmas import DEFAULT_SCENE, SCENE_KEYS, SCENES, ChristmasLights, normalize_scene
 
 # Newer tapo releases renamed SegmentEffectType.None to NONE
-APP_VERSION = "5.0"
+APP_VERSION = "5.1"
 
 SEGMENT_EFFECT_NONE = getattr(SegmentEffectType, "None", None) or SegmentEffectType.NONE
 
@@ -405,6 +409,47 @@ def save_mode(mode):
     tuning = dict(_read_tuning_raw() or {})
     tuning["mode"] = normalize_mode(mode)
     _update_config_key("tuning", tuning)
+
+
+def _clean_mappings(raw, total):
+    """Keep only well-formed mapping entries that fit a strip of `total` segments."""
+    cleaned = []
+    if not isinstance(raw, list):
+        return cleaned
+    for m in raw:
+        if not isinstance(m, dict) or m.get("edge") not in EDGES:
+            continue
+        try:
+            start, end = int(m.get("start", 0)), int(m.get("end", 0))
+        except (TypeError, ValueError):
+            continue
+        start, end = max(0, start), min(total - 1, end)
+        if start > end:
+            continue
+        entry = {"start": start, "end": end, "edge": m["edge"]}
+        if m.get("reverse"):
+            entry["reverse"] = True
+        cleaned.append(entry)
+    return cleaned
+
+
+def load_zone_profiles():
+    """Saved zone-mapping profiles: {name: {"type": str, "mappings": [...]}}."""
+    raw = _read_config().get("zone_profiles")
+    profiles = {}
+    if not isinstance(raw, dict):
+        return profiles
+    for name, prof in raw.items():
+        if isinstance(name, str) and name.strip() and isinstance(prof, dict):
+            mappings = prof.get("mappings")
+            if isinstance(mappings, list):
+                profiles[name] = {"type": str(prof.get("type", "")), "mappings": mappings}
+    return profiles
+
+
+def save_zone_profiles(profiles):
+    """Persist only the "zone_profiles" dict, keeping the rest of the config intact."""
+    _update_config_key("zone_profiles", profiles)
 
 
 # -----------------------------
@@ -1139,15 +1184,10 @@ class ZoneMappingDialog(QDialog):
         self.setWindowTitle("Map Strip Zones")
         self.setMinimumWidth(520)
         self._total = total_segments
+        self._device_type = device_type
         self._assignments = {}  # seg_index -> edge
-
-        # Load existing mappings
         self._directions = {}  # (edge, start_seg) → bool (True = reversed)
-        for m in (mappings or []):
-            for s in range(m.get("start", 0), m.get("end", 0) + 1):
-                self._assignments[s] = m.get("edge", "bottom")
-            if m.get("reverse"):
-                self._directions[(m["edge"], m["start"])] = True
+        self._load_mappings(mappings)
 
         # Background event loop for device commands
         self._loop = asyncio.new_event_loop()
@@ -1161,6 +1201,25 @@ class ZoneMappingDialog(QDialog):
         self._status = QLabel("Connecting to device for live preview...")
         self._status.setStyleSheet("opacity: 0.7;")
         layout.addWidget(self._status)
+
+        # Saved mapping profiles
+        profile_row = QHBoxLayout()
+        profile_row.addWidget(QLabel("Profile:"))
+        self._profile_box = QComboBox()
+        self._profile_box.setMinimumWidth(180)
+        self._profile_box.setToolTip("Pick a saved profile to load its mapping")
+        self._profile_box.activated.connect(self._on_profile_chosen)
+        profile_row.addWidget(self._profile_box, 1)
+        save_prof_btn = QPushButton("Save as…")
+        save_prof_btn.setToolTip("Save the current mapping as a named profile")
+        save_prof_btn.clicked.connect(self._save_profile)
+        profile_row.addWidget(save_prof_btn)
+        self._del_prof_btn = QPushButton("Delete")
+        self._del_prof_btn.setToolTip("Delete the selected profile")
+        self._del_prof_btn.clicked.connect(self._delete_profile)
+        profile_row.addWidget(self._del_prof_btn)
+        layout.addLayout(profile_row)
+        self._reload_profiles()
 
         self._monitor = MonitorPreviewWidget(total_segments)
         if callable(letterbox_fracs):
@@ -1198,13 +1257,19 @@ class ZoneMappingDialog(QDialog):
         edge_row.addWidget(clear_btn)
         layout.addLayout(edge_row)
 
-        self._summary = QLabel()
-        self._summary.setWordWrap(True)
-        self._summary.setStyleSheet("opacity: 0.8; font-size: 11px;")
-        layout.addWidget(self._summary)
-
-        self._dir_layout = QVBoxLayout()
-        layout.addLayout(self._dir_layout)
+        # Mapped groups (edge, range, direction + Flip), compact and scrollable so the
+        # buttons below never get pushed off the window however many groups there are
+        self._groups_widget = QWidget()
+        self._groups_grid = QGridLayout(self._groups_widget)
+        self._groups_grid.setContentsMargins(4, 2, 4, 2)
+        self._groups_grid.setHorizontalSpacing(6)
+        self._groups_grid.setVerticalSpacing(2)
+        self._groups_scroll = QScrollArea()
+        self._groups_scroll.setWidgetResizable(True)
+        self._groups_scroll.setFrameShape(QFrame.Shape.StyledPanel)
+        self._groups_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._groups_scroll.setWidget(self._groups_widget)
+        layout.addWidget(self._groups_scroll)
 
         view_btn = QPushButton("View All Mappings on Strip")
         view_btn.clicked.connect(self._preview_all)
@@ -1216,7 +1281,9 @@ class ZoneMappingDialog(QDialog):
         layout.addWidget(rev_all_btn)
 
         btns = QHBoxLayout()
-        ok_btn = QPushButton("OK")
+        ok_btn = QPushButton("Save")
+        ok_btn.setDefault(True)
+        ok_btn.setToolTip("Keep this mapping for the device (then Save && Start in the main window)")
         ok_btn.clicked.connect(self.accept)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
@@ -1229,6 +1296,92 @@ class ZoneMappingDialog(QDialog):
 
         # Connect to device
         self._connect_device(ip, device_type)
+
+    def _load_mappings(self, mappings):
+        self._assignments.clear()
+        self._directions.clear()
+        for m in (mappings or []):
+            for s in range(m.get("start", 0), m.get("end", 0) + 1):
+                if 0 <= s < self._total:
+                    self._assignments[s] = m.get("edge", "bottom")
+            if m.get("reverse"):
+                self._directions[(m["edge"], m["start"])] = True
+
+    # --- profiles ---
+
+    def _reload_profiles(self, select=None):
+        self._profiles = load_zone_profiles()
+        box = self._profile_box
+        box.blockSignals(True)
+        box.clear()
+        box.addItem("— choose a profile —")
+        for name in sorted(self._profiles, key=str.lower):
+            prof_type = self._profiles[name]["type"]
+            box.addItem(name if not prof_type or prof_type == self._device_type else f"{name} ({prof_type})",
+                        name)
+        idx = box.findData(select) if select else -1
+        box.setCurrentIndex(max(idx, 0))
+        box.blockSignals(False)
+        self._del_prof_btn.setEnabled(bool(self._profiles))
+
+    def _selected_profile(self):
+        return self._profile_box.currentData()
+
+    def _on_profile_chosen(self, _index):
+        name = self._selected_profile()
+        prof = self._profiles.get(name) if name else None
+        if not prof:
+            return
+        self._load_mappings(_clean_mappings(prof["mappings"], self._total))
+        self._strip.set_assignments(self._assignments)
+        self._strip.clear_selection()
+        self._refresh_ui()
+        self._preview_all()
+        note = ""
+        if prof["type"] and prof["type"] != self._device_type:
+            note = f" (made for {prof['type']}, adjusted to {self._total} segments)"
+        self._status.setText(f"Loaded profile \"{name}\"{note}.")
+
+    def _save_profile(self):
+        mappings = self.get_mappings()
+        if not mappings:
+            QMessageBox.information(self, "Save profile", "Map some segments first.")
+            return
+        name, ok = QInputDialog.getText(self, "Save profile", "Profile name:",
+                                        text=self._selected_profile() or "")
+        name = name.strip()
+        if not ok or not name:
+            return
+        profiles = load_zone_profiles()
+        if name in profiles and QMessageBox.question(
+                self, "Save profile", f"Replace the profile \"{name}\"?") != QMessageBox.StandardButton.Yes:
+            return
+        profiles[name] = {"type": self._device_type, "mappings": mappings}
+        try:
+            save_zone_profiles(profiles)
+        except OSError as e:
+            QMessageBox.warning(self, "Save profile", f"Could not save the profile: {e}")
+            return
+        self._reload_profiles(select=name)
+        self._status.setText(f"Profile \"{name}\" saved.")
+
+    def _delete_profile(self):
+        name = self._selected_profile()
+        if not name:
+            QMessageBox.information(self, "Delete profile", "Choose a profile in the list first.")
+            return
+        if QMessageBox.question(self, "Delete profile",
+                                f"Delete the profile \"{name}\"?") != QMessageBox.StandardButton.Yes:
+            return
+        profiles = load_zone_profiles()
+        profiles.pop(name, None)
+        try:
+            save_zone_profiles(profiles)
+        except OSError as e:
+            QMessageBox.warning(self, "Delete profile", f"Could not delete the profile: {e}")
+            return
+        self._reload_profiles()
+        self._status.setText(f"Profile \"{name}\" deleted.")
 
     def _connect_device(self, ip, device_type):
         async def _do():
@@ -1361,50 +1514,58 @@ class ZoneMappingDialog(QDialog):
         self._monitor.set_assignments(self._assignments)
         groups = self._get_groups()
 
-        # Summary text
-        parts = []
-        for edge, start, end in groups:
-            rng = f"{start}-{end}" if start != end else f"{start}"
-            parts.append(f"{EDGE_LABELS.get(edge, edge)}: seg {rng}")
-        self._summary.setText("\n".join(parts) if parts else "No segments mapped yet")
-
-        # Clear old direction buttons
-        while self._dir_layout.count():
-            item = self._dir_layout.takeAt(0)
+        # Clear the old rows
+        grid = self._groups_grid
+        while grid.count():
+            item = grid.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
-        # Add direction toggle per group
-        for edge, start, end in groups:
-            if start == end:
-                continue  # single segment, no direction needed
-            row = QHBoxLayout()
-            is_horiz = edge in HORIZONTAL_EDGES
-            rev = self._directions.get((edge, start), False)
+        if not groups:
+            empty = QLabel("No segments mapped yet")
+            empty.setStyleSheet("font-size: 11px;")
+            grid.addWidget(empty, 0, 0)
 
-            if is_horiz:
-                fwd_label = f"Seg {start}→{end}:  Screen Left → Right"
-                rev_label = f"Seg {start}→{end}:  Screen Right → Left"
-            else:
-                fwd_label = f"Seg {start}→{end}:  Screen Top → Bottom"
-                rev_label = f"Seg {start}→{end}:  Screen Bottom → Top"
-
-            label = QLabel(rev_label if rev else fwd_label)
+        # One short entry per group, two per row: "■ Bottom 0–12  L→R [⇄]"
+        cols = 2
+        for i, (edge, start, end) in enumerate(groups):
+            r, c = divmod(i, cols)
+            red, green, blue = EDGE_RGB[edge]
+            name = EDGE_LABELS.get(edge, edge)
+            rng = f"{start}–{end}" if start != end else f"{start}"
+            head = (f"<span style='color: rgb({red},{green},{blue});'>■</span> "
+                    f"<b>{name}</b> {rng}")
+            label = QLabel()
             label.setStyleSheet("font-size: 11px;")
-            btn = QPushButton("Flip")
-            btn.setFixedWidth(50)
+            grid.addWidget(label, r, c * 3)
+            if start == end:
+                label.setText(head)  # single segment: no direction
+                continue
+            fwd, rev = ("L→R", "R→L") if edge in HORIZONTAL_EDGES else ("T→B", "B→T")
+            label.setToolTip("Direction on screen: L/R = left/right, T/B = top/bottom")
 
-            def _flip(_, e=edge, s=start, lbl=label, fl=fwd_label, rl=rev_label):
-                cur = self._directions.get((e, s), False)
-                self._directions[(e, s)] = not cur
-                lbl.setText(rl if not cur else fl)
+            def _set_text(lbl=label, h=head, f=fwd, rv=rev, e=edge, s=start):
+                lbl.setText(f"{h} &nbsp;{rv if self._directions.get((e, s), False) else f}")
+
+            _set_text()
+            btn = QPushButton("⇄")
+            btn.setFixedWidth(28)
+            btn.setToolTip("Flip direction")
+
+            def _flip(_, e=edge, s=start, upd=_set_text):
+                self._directions[(e, s)] = not self._directions.get((e, s), False)
+                upd()
 
             btn.clicked.connect(_flip)
-            row.addWidget(label)
-            row.addWidget(btn)
-            container = QWidget()
-            container.setLayout(row)
-            self._dir_layout.addWidget(container)
+            grid.addWidget(btn, r, c * 3 + 1)
+        # Spacer column between the two entries of a row
+        grid.setColumnMinimumWidth(2, 16)
+        grid.setColumnStretch(cols * 3, 1)
+
+        # Show at most ~4 rows, scroll for the rest
+        rows = max(1, -(-len(groups) // cols))
+        row_h = 30
+        self._groups_scroll.setFixedHeight(min(rows, 4) * row_h + 8)
 
     def get_mappings(self):
         if not self._assignments:

@@ -58,6 +58,8 @@ No installation. No admin privileges. No Python.
 
 **Center lines:** besides the four screen borders, strip segments can be mapped to **H Center** (a horizontal line through the middle of the picture, `"center"` in the config) or **V Center** (a vertical one, `"vcenter"`), in Map Zones.
 
+**Zone profiles:** Map Zones can keep several named mappings. **Save as…** stores the current one, picking it in **Profile** loads it (a profile made for another strip model is trimmed to this strip's segments) and **Delete** removes it. They are saved right away under `"zone_profiles"` in `tapo_devices.json`.
+
 **Modo:** *Películas y videos musicales* follows cuts and motion at once; *Imágenes suaves* is for slow pictures: every change (cuts included) melts in slowly and neighbouring segments mix. The soft mode has its own smoothing, so the **Smoothing** selector is disabled there.
 
 **Smoothing:** the **Smoothing** selector (`Off`, `Low`, `Medium` — default —, `High`) applies a low-pass filter per segment/bulb, in real time units so it does not depend on how fast the strip answers: gradual changes and noise are smoothed, scene cuts (detected at the capture rate) are applied at once. Hue is averaged on the color circle, so red↔magenta never fades through green. Changes apply instantly while running.
