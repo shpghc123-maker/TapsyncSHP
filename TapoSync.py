@@ -48,6 +48,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSlider,
     QStyle,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -67,7 +68,9 @@ from audio import AudioEngine
 from color import (
     COLUMN_COUNT,
     COLUMN_EDGES,
+    DARK_BOOST_MAX,
     DEFAULT_MODE,
+    MIN_BRIGHTNESS_MAX,
     MODE_MUSIC,
     MODE_SOFT,
     MODE_VIDEO,
@@ -84,8 +87,10 @@ from color import (
     SoftSmoother,
     apply_gamma,
     blur_matrix,
+    boost_dark,
     device_rows,
     downsample_area,
+    lift_floor,
     normalize_mode,
     normalize_smoothing,
     reduction_factor,
@@ -104,7 +109,7 @@ from music import (
 from xmas import DEFAULT_SCENE, SCENE_KEYS, SCENES, ChristmasLights, normalize_scene
 
 # Newer tapo releases renamed SegmentEffectType.None to NONE
-APP_VERSION = "5.2"
+APP_VERSION = "5.5"
 
 SEGMENT_EFFECT_NONE = getattr(SegmentEffectType, "None", None) or SegmentEffectType.NONE
 
@@ -201,6 +206,8 @@ DEFAULT_TUNING = {
     "xmas_scene": DEFAULT_SCENE,       # Christmas mode: one of xmas.SCENE_KEYS
     "music_palette": DEFAULT_PALETTE,  # music mode: one of music.PALETTE_KEYS
     "music_lead": 0.8,      # music mode: beats are drawn this share of the send time early (0 = off)
+    "min_brightness": 0.0,  # screen modes: lowest LED brightness of a lit segment (0-60 %, 0 = off)
+    "dark_boost": 0.0,      # screen modes: lift of dark scenes (0-100, 0 = off)
     "gamma": 1.4,           # strip brightness curve: 1.0 = linear, higher = darker shadows
     "fixed_effect_id": True,  # reuse one effect id per strip, so frames update it in place
     "trail_s": 0.5,         # strips: a segment left by a moving object fades out over this time (0 = off)
@@ -336,6 +343,8 @@ def load_tuning():
     tuning["soft_s"] = min(tuning["soft_s"], SOFT_MAX_S)
     tuning["soft_blur"] = min(tuning["soft_blur"], SOFT_BLUR_MAX)
     tuning["music_lead"] = min(tuning["music_lead"], 1.5)
+    tuning["min_brightness"] = min(tuning["min_brightness"], float(MIN_BRIGHTNESS_MAX))
+    tuning["dark_boost"] = min(tuning["dark_boost"], float(DARK_BOOST_MAX))
     return tuning
 
 
@@ -1908,6 +1917,13 @@ class AmbilightController(QObject):
         self.music_effect = tuning["music_effect"]
         self.xmas_scene = tuning["xmas_scene"]
         self.music_palette = tuning["music_palette"]
+        # Read by every device_sender iteration: the sliders act while running
+        self.min_brightness = tuning["min_brightness"]
+        self.dark_boost = tuning["dark_boost"]
+
+    def set_brightness_controls(self, min_brightness, dark_boost):
+        self.min_brightness = min(max(float(min_brightness), 0.0), float(MIN_BRIGHTNESS_MAX))
+        self.dark_boost = min(max(float(dark_boost), 0.0), float(DARK_BOOST_MAX))
 
     def set_xmas_scene(self, scene):
         self.xmas_scene = normalize_scene(scene)
@@ -2298,8 +2314,14 @@ class AmbilightController(QObject):
                     if smoother.ramping:
                         # Mid-ramp: send the intermediate steps instead of quantizing them
                         eps = (min(hue_eps, RAMP_HUE_EPS), min(sv_eps, RAMP_SV_EPS))
+                screen_mode = not (music or festive)
+                if screen_mode and self.dark_boost > 0:
+                    vals[:, 2] = boost_dark(vals[:, 2], self.dark_boost)
                 if is_strip:
                     vals[:, 2] = apply_gamma(vals[:, 2], gamma)
+                if screen_mode and self.min_brightness > 0:
+                    lit = ~np.asarray(off, dtype=bool)
+                    vals[lit, 2] = lift_floor(vals[lit, 2], self.min_brightness)
                 vals[:, 0] = np.rint(vals[:, 0]) % 360.0
                 vals[:, 1:3] = np.clip(np.rint(vals[:, 1:3]), 1.0, 100.0)
                 vec = (vals.astype(np.float32), off)
@@ -2748,6 +2770,23 @@ class MainWindow(QWidget):
         capture_row.addWidget(self.smoothing_box)
         self._sync_smoothing_enabled()
         layout.addLayout(capture_row)
+
+        # Brightness for dark videos (screen modes): minimum brightness + dark-scene lift
+        light_row = QGridLayout()
+        light_row.setHorizontalSpacing(8)
+        self.min_slider, self.min_value = self._brightness_slider(
+            "Brillo mínimo:", MIN_BRIGHTNESS_MAX, self.controller.min_brightness, light_row, 0,
+            "Brillo más bajo de una zona encendida. 0 = como siempre.\n"
+            "Subilo si en videos oscuros la tira queda muy apagada; el negro total sigue apagado.")
+        self.boost_slider, self.boost_value = self._brightness_slider(
+            "Realce de oscuros:", DARK_BOOST_MAX, self.controller.dark_boost, light_row, 1,
+            "Aclara las partes oscuras de la imagen sin cambiar las brillantes. 0 = como siempre.")
+        light_row.setColumnStretch(1, 1)
+        layout.addLayout(light_row)
+        self._save_light_timer = QTimer(self)
+        self._save_light_timer.setSingleShot(True)
+        self._save_light_timer.timeout.connect(self._save_brightness_controls)
+        self._update_brightness_labels()
         self._capture_desc = ""  # backend reported by the running capture thread
 
         self.rows = QVBoxLayout()
@@ -2867,6 +2906,28 @@ class MainWindow(QWidget):
             }
             QPushButton:hover {
                 background-color: #1d4ed8;
+            }
+            QSlider::groove:horizontal {
+                height: 6px;
+                border-radius: 3px;
+                background: rgba(55, 65, 110, 70);
+            }
+            QSlider::sub-page:horizontal {
+                border-radius: 3px;
+                background: #2563eb;
+            }
+            QSlider::handle:horizontal {
+                width: 16px;
+                margin: -6px 0;
+                border-radius: 8px;
+                background: white;
+                border: 2px solid #2563eb;
+            }
+            QSlider::sub-page:horizontal:disabled {
+                background: rgba(55, 65, 110, 90);
+            }
+            QSlider::handle:horizontal:disabled {
+                border: 2px solid rgba(55, 65, 110, 110);
             }
             QMenu {
                 background-color: white;
@@ -3050,10 +3111,51 @@ class MainWindow(QWidget):
         mode = MODE_KEYS[index]
         self.controller.set_mode(mode)
         self._sync_smoothing_enabled()
+        self._update_brightness_labels()
         try:
             save_mode(mode)
         except Exception as e:
             log.warning("Could not save mode: %s", e)
+
+    def _brightness_slider(self, text, maximum, value, grid, row, tooltip):
+        label = QLabel(text)
+        label.setStyleSheet("font-weight: bold;")
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, int(maximum))
+        slider.setSingleStep(1)
+        slider.setPageStep(5)
+        slider.setValue(round(value))
+        slider.setToolTip(tooltip)
+        label.setToolTip(tooltip)
+        shown = QLabel()
+        shown.setMinimumWidth(40)
+        shown.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        slider.valueChanged.connect(self._on_brightness_changed)
+        grid.addWidget(label, row, 0)
+        grid.addWidget(slider, row, 1)
+        grid.addWidget(shown, row, 2)
+        return slider, shown
+
+    def _update_brightness_labels(self):
+        self.min_value.setText(f"{self.min_slider.value()} %")
+        self.boost_value.setText(f"{self.boost_slider.value()}")
+        # They act on the screen colors: no effect in the music and Christmas modes
+        screen = self.controller.mode in (MODE_VIDEO, MODE_SOFT)
+        for w in (self.min_slider, self.boost_slider):
+            w.setEnabled(screen)
+
+    def _on_brightness_changed(self, _value):
+        # Applied at once (the senders read it every frame), saved shortly after dragging stops
+        self.controller.set_brightness_controls(self.min_slider.value(), self.boost_slider.value())
+        self._update_brightness_labels()
+        self._save_light_timer.start(400)
+
+    def _save_brightness_controls(self):
+        try:
+            save_tuning_key("min_brightness", float(self.min_slider.value()))
+            save_tuning_key("dark_boost", float(self.boost_slider.value()))
+        except Exception as e:
+            log.warning("Could not save brightness controls: %s", e)
 
     def _on_smoothing_activated(self, index):
         level = SMOOTHING_MODES[index]

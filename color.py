@@ -713,6 +713,33 @@ def apply_gamma(v_pct, gamma):
     return 100.0 * (np.clip(v_pct, 0.0, 100.0) / 100.0) ** gamma
 
 
+DARK_BOOST_MAX = 100
+MIN_BRIGHTNESS_MAX = 60
+FLOOR_RAMP = 1.5     # LED percent: the minimum brightness fades in over the lowest values
+                     # (a dark video is ~5 % on the LEDs, so the ramp must stay well below)
+
+
+def boost_dark(v_pct, amount):
+    """"Realce de oscuros": lift dark values, leave bright ones (0 = unchanged, 100 = strongest).
+    A power curve on the screen brightness: at 100, 5 % -> 37 % and 50 % -> 79 %."""
+    amount = min(max(float(amount), 0.0), DARK_BOOST_MAX) / 100.0
+    if amount <= 0.0:
+        return np.asarray(v_pct, dtype=np.float64)
+    return 100.0 * (np.clip(v_pct, 0.0, 100.0) / 100.0) ** (1.0 / (1.0 + 2.0 * amount))
+
+
+def lift_floor(v_pct, floor):
+    """"Brillo mínimo": lit values are spread over [floor, 100] (LED percent) so dark scenes
+    never get too dim; true black stays black and reaches the floor over FLOOR_RAMP."""
+    v = np.clip(np.asarray(v_pct, dtype=np.float64), 0.0, 100.0)
+    floor = min(max(float(floor), 0.0), float(MIN_BRIGHTNESS_MAX))
+    if floor <= 0.0:
+        return v
+    ramp = np.clip(v / FLOOR_RAMP, 0.0, 1.0)
+    ramp = ramp * ramp * (3.0 - 2.0 * ramp)
+    return floor * ramp + (100.0 - floor) * v / 100.0
+
+
 def hsv_distance(a, b):
     """Row distance (0-1) of HSV arrays (N, 3) in the HSV cone: hue counts as much as the
     color is saturated and bright, so dark or gray rows with noisy hues are not "far"."""
