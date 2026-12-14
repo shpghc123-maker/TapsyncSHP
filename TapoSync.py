@@ -16,6 +16,7 @@ Highlights:
 """
 
 import asyncio
+import collections
 import ctypes
 import json
 import logging
@@ -66,10 +67,18 @@ import capture
 import letterbox
 from audio import AudioEngine
 from color import (
+    COLOR_VIVID,
+    COLOR_WEIGHTINGS,
+    COLUMN_BLEND,
     COLUMN_COUNT,
     COLUMN_EDGES,
+    COLUMN_OVERLAP,
+    COLUMN_SPREAD,
+    COLUMN_TRAIL_S,
     DARK_BOOST_MAX,
+    DEFAULT_COLOR_WEIGHTING,
     DEFAULT_MODE,
+    FLASH_WINDOW_S,
     MIN_BRIGHTNESS_MAX,
     MODE_MUSIC,
     MODE_SOFT,
@@ -91,9 +100,12 @@ from color import (
     device_rows,
     downsample_area,
     lift_floor,
+    normalize_color_weighting,
     normalize_mode,
     normalize_smoothing,
+    pick_flashes,
     reduction_factor,
+    same_scene,
 )
 from music import (
     DEFAULT_EFFECT,
@@ -109,7 +121,7 @@ from music import (
 from xmas import DEFAULT_SCENE, SCENE_KEYS, SCENES, ChristmasLights, normalize_scene
 
 # Newer tapo releases renamed SegmentEffectType.None to NONE
-APP_VERSION = "5.5"
+APP_VERSION = "5.6"
 
 SEGMENT_EFFECT_NONE = getattr(SegmentEffectType, "None", None) or SegmentEffectType.NONE
 
@@ -190,6 +202,7 @@ def setup_logging():
 
 GAMMA_MIN, GAMMA_MAX = 0.5, 3.0
 TRAIL_MAX_S, SPREAD_MAX = 3.0, 2.0
+COLUMN_BLEND_MAX, COLUMN_OVERLAP_MAX = 0.45, 0.5
 SOFT_MAX_S, SOFT_BLUR_MAX = 10.0, 10.0
 
 DEFAULT_TUNING = {
@@ -212,6 +225,13 @@ DEFAULT_TUNING = {
     "fixed_effect_id": True,  # reuse one effect id per strip, so frames update it in place
     "trail_s": 0.5,         # strips: a segment left by a moving object fades out over this time (0 = off)
     "spread": 1.0,          # strips: how much bright segments spill onto dark neighbours (0 = off)
+    # The same filters for the 12 vertical columns (col1..col12), which hold only 4-5 segments each
+    "column_blend": COLUMN_BLEND,      # spatial blend (side weight of a [a, 1-2a, a] kernel; 0 = off)
+    "column_overlap": COLUMN_OVERLAP,  # window overlap between neighbouring segments (0-0.5)
+    "column_spread": COLUMN_SPREAD,    # spill onto dark neighbours (0 = off, 1 = like the borders)
+    "column_trail_s": COLUMN_TRAIL_S,  # trail cap (s): columns use min(trail_s, this)
+    "hold_flashes": True,   # "Retener destellos": what flashes between two sends is still sent
+    "color_weighting": DEFAULT_COLOR_WEIGHTING,  # "natural" | "vivid" ("Colores: Natural / Vivos")
     # Experimental: strips fade between frames by themselves. Slower (~300 vs ~244 ms per frame
     # on an L930) and it did not make motion look smoother.
     "hw_transition": False,
@@ -324,6 +344,9 @@ def load_tuning():
         if key == "music_palette":
             tuning[key] = normalize_palette(raw.get(key, default))
             continue
+        if key == "color_weighting":
+            tuning[key] = normalize_color_weighting(raw.get(key, default))
+            continue
         if isinstance(default, bool):
             value = raw.get(key, default)
             if isinstance(value, bool):
@@ -340,6 +363,10 @@ def load_tuning():
     tuning["transition_ms"] = min(tuning["transition_ms"], float(TRANSITION_MAX_MS))
     tuning["trail_s"] = min(tuning["trail_s"], TRAIL_MAX_S)
     tuning["spread"] = min(tuning["spread"], SPREAD_MAX)
+    tuning["column_blend"] = min(tuning["column_blend"], COLUMN_BLEND_MAX)
+    tuning["column_overlap"] = min(tuning["column_overlap"], COLUMN_OVERLAP_MAX)
+    tuning["column_spread"] = min(tuning["column_spread"], SPREAD_MAX)
+    tuning["column_trail_s"] = min(tuning["column_trail_s"], TRAIL_MAX_S)
     tuning["soft_s"] = min(tuning["soft_s"], SOFT_MAX_S)
     tuning["soft_blur"] = min(tuning["soft_blur"], SOFT_BLUR_MAX)
     tuning["music_lead"] = min(tuning["music_lead"], 1.5)
@@ -786,15 +813,21 @@ def payload_changed(prev, new, hue_eps, sv_eps):
 
 
 class LatestFrame:
-    """Single-slot mailbox: newest frame wins, older unread frames are discarded."""
+    """Single-slot mailbox: newest frame wins, older unread frames are discarded.
 
-    def __init__(self):
+    It also keeps the frames of the last ``history_s`` seconds (``recent_since``), so a
+    consumer that was busy can still see what was shown meanwhile ("Retener destellos").
+    """
+
+    def __init__(self, history_s=0.0):
         self._cond = threading.Condition()
         self._version = 0
         self._data = None
         self._taken = True
         self._closed = False
         self._wakers = []   # (loop, asyncio.Event) of asyncio consumers
+        self._history_s = float(history_s)
+        self._history = collections.deque()   # (version, data, publish time)
 
     def subscribe(self, loop):
         """Return an asyncio.Event (owned by ``loop``) that is set on every publish/close."""
@@ -816,10 +849,20 @@ class LatestFrame:
             dropped_prev = self._data is not None and not self._taken
             self._version += 1
             self._data = data
+            if self._history_s > 0:
+                now = time.perf_counter()
+                self._history.append((self._version, data, now))
+                while self._history and now - self._history[0][2] > self._history_s:
+                    self._history.popleft()
             self._taken = False
             self._cond.notify_all()
             self._wake()
             return dropped_prev
+
+    def recent_since(self, version):
+        """[(version, data), ...] of the kept frames newer than ``version``, oldest first."""
+        with self._cond:
+            return [(v, d) for v, d, _ in self._history if v > version]
 
     def take_newer(self, seen_version):
         """Non-blocking wait_newer: (version, data), or (seen_version, None) if nothing newer."""
@@ -1751,6 +1794,10 @@ MODE_OPTIONS = [
 MODE_KEYS = [mode for _, mode in MODE_OPTIONS]
 assert set(MODE_KEYS) == set(MODES)
 
+COLOR_OPTIONS = [("Natural", "natural"), ("Vivos", "vivid")]
+COLOR_KEYS = [key for _, key in COLOR_OPTIONS]
+assert set(COLOR_KEYS) == set(COLOR_WEIGHTINGS)
+
 
 class LetterboxDialog(QDialog):
     """Custom black-bar crop: four percentages of the captured screen."""
@@ -1920,6 +1967,15 @@ class AmbilightController(QObject):
         # Read by every device_sender iteration: the sliders act while running
         self.min_brightness = tuning["min_brightness"]
         self.dark_boost = tuning["dark_boost"]
+        # Read by every device_sender iteration / every captured frame
+        self.hold_flashes = tuning["hold_flashes"]
+        self.color_weighting = tuning["color_weighting"]
+
+    def set_hold_flashes(self, enabled):
+        self.hold_flashes = bool(enabled)
+
+    def set_color_weighting(self, weighting):
+        self.color_weighting = normalize_color_weighting(weighting)
 
     def set_brightness_controls(self, min_brightness, dark_boost):
         self.min_brightness = min(max(float(min_brightness), 0.0), float(MIN_BRIGHTNESS_MAX))
@@ -2113,12 +2169,14 @@ class AmbilightController(QObject):
         hw_transition, transition_ms = tuning["hw_transition"], int(tuning["transition_ms"])
         debug_env = debug_env_enabled()
         perf = time.perf_counter
-        bus = LatestFrame()
+        bus = LatestFrame(FLASH_WINDOW_S)
 
         capture_thread = threading.Thread(
             target=self._capture_loop,
             args=(bus, plans, stats, stop_event, monitor_index, tuning["boost_priority"],
-                  tuple(t * tuning["spread"] for t in SPREAD_TAPS)),
+                  tuple(t * tuning["spread"] for t in SPREAD_TAPS),
+                  {"column_spatial": tuning["column_blend"], "column_overlap": tuning["column_overlap"],
+                   "column_spread": tuple(t * tuning["column_spread"] for t in SPREAD_TAPS)}),
             name="TapoSync-capture",
             daemon=True,
         )
@@ -2200,15 +2258,25 @@ class AmbilightController(QObject):
             is_strip = bool(plans[idx].groups)
             blur = None
             if is_strip:
-                smoother.trail = tuning["trail_s"]
                 mapped = np.zeros(plans[idx].total_segments, dtype=bool)
-                for _, seg_list, _ in plans[idx].groups:
-                    mapped[[k for k in seg_list if 0 <= k < len(mapped)]] = True
+                trail = np.full(plans[idx].total_segments, tuning["trail_s"])
+                for edge, seg_list, _ in plans[idx].groups:
+                    segs = [k for k in seg_list if 0 <= k < len(mapped)]
+                    mapped[segs] = True
+                    if edge in COLUMN_EDGES:
+                        # Short trails: a column has few segments, a long one smears it
+                        trail[segs] = min(tuning["trail_s"], tuning["column_trail_s"])
+                smoother.trail = trail if np.ptp(trail) > 0 else tuning["trail_s"]
                 blur = blur_matrix(mapped, tuning["soft_blur"])
             soft_smoother = SoftSmoother(tuning["soft_s"], blur)
             visualizer = MusicVisualizer(mapped if is_strip else np.ones(1, dtype=bool))
             christmas = ChristmasLights(mapped if is_strip else np.ones(1, dtype=bool))
             send_s = 0.25       # running average of this device's send time (music lead)
+            # "Retener destellos": rows of the frames seen since the last send
+            sent_ver = None     # version of the frame of the last successful send
+            sent_cuts = 0       # its scene-cut counter
+            sent_rows = None    # (values, off) sent then, before smoothing (screen colors)
+            frame_rows = {}     # version -> (values, off) cache of the kept frames
             cut_pending = True  # a scene cut not shown yet: the next send must not fade
             seen_cuts = 0
             frame_ready = bus.subscribe(asyncio.get_running_loop())
@@ -2265,6 +2333,7 @@ class AmbilightController(QObject):
                     continue
                 vals, off = rows
                 eps = (hue_eps, sv_eps)
+                held = None
                 jumps = colors.jump_counts[idx] if colors.jump_counts else None
                 jump = None
                 if jumps is not None and seen_jumps is not None and jumps.shape == seen_jumps.shape:
@@ -2282,6 +2351,35 @@ class AmbilightController(QObject):
                 music = self.mode == MODE_MUSIC
                 festive = self.mode == MODE_XMAS
                 tau = SMOOTHING_TAU[self.smoothing]
+                if self.mode == MODE_VIDEO and self.hold_flashes and sent_ver is not None:
+                    # A flash shown and gone while the previous request was in flight would
+                    # never reach the device: send the most striking frame of each row instead
+                    window = []     # (scene-cut counter, rows) of the frames in between
+                    for v_old, frame in bus.recent_since(sent_ver):
+                        if v_old >= seen:
+                            continue
+                        if v_old not in frame_rows:
+                            frame_rows[v_old] = device_rows(frame, idx)
+                        if frame_rows[v_old] is not None:
+                            window.append((frame.cut_counts[idx] if frame.cut_counts else 0, frame_rows[v_old]))
+                    if cuts != sent_cuts:
+                        # After a real cut only the new scene counts (the old one would delay
+                        # the cut). When the picture is back to how the sent scene last looked,
+                        # the cuts in between were a flash, exactly what must not be lost.
+                        before = [r for c, r in window if c == sent_cuts]
+                        if not same_scene((vals, off), before[-1] if before else sent_rows):
+                            window = [(c, r) for c, r in window if c == cuts]
+                    history = [r for _, r in window]
+                    vals, off, held = pick_flashes((vals, off), history, (sent_rows,))
+                    if held.any():
+                        jump = held if jump is None else (jump | held)
+                    else:
+                        held = None
+                if len(frame_rows) > 4 * MAX_CAPTURE_FPS * FLASH_WINDOW_S:
+                    # No send for a while: forget what the bus no longer keeps either
+                    oldest = seen - 2 * MAX_CAPTURE_FPS * FLASH_WINDOW_S
+                    frame_rows = {v: r for v, r in frame_rows.items() if v > oldest}
+                screen_rows = (vals, off)
                 if not soft:
                     soft_smoother.reset()
                 if festive:
@@ -2309,7 +2407,7 @@ class AmbilightController(QObject):
                 else:
                     # Runs at this device's send rate, before the skip filter
                     smoother.tau = tau * HW_TAU_SCALE if is_strip and hw_transition else tau
-                    vals = smoother.update(vals, off, jump=jump, cut=new_cut)
+                    vals = smoother.update(vals, off, jump=jump, cut=new_cut, force=held)
                     off = smoother.off
                     if smoother.ramping:
                         # Mid-ramp: send the intermediate steps instead of quantizing them
@@ -2349,6 +2447,8 @@ class AmbilightController(QObject):
                     cut_pending = False
                     last_sent = vec
                     last_sent_at = last_ok[idx] = perf()
+                    sent_ver, sent_cuts, sent_rows = seen, cuts, screen_rows
+                    frame_rows = {v: r for v, r in frame_rows.items() if v > sent_ver}
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -2429,7 +2529,7 @@ class AmbilightController(QObject):
             await turn_off_devices(devices)
 
     def _capture_loop(self, bus, plans, stats, stop_event, monitor_index=0, boost_thread=False,
-                      spread=()):
+                      spread=(), column_filters=None):
         """Producer thread: capture + compute as fast as allowed, publish newest frame."""
         if boost_thread:
             WindowsTweaks.boost_current_thread()
@@ -2566,7 +2666,8 @@ class AmbilightController(QObject):
                     t, b, l, r = crop
                     img = img[t:img_h - b, l:img_w - r]
                 if sampling is None or not sampling.matches(img.shape):
-                    sampling = SamplingPlan(img.shape, plans, spread=spread)
+                    sampling = SamplingPlan(img.shape, plans, spread=spread, **(column_filters or {}))
+                sampling.vivid = self.color_weighting == COLOR_VIVID
                 version += 1
                 colors = jumps.update(sampling.compute(img, version, t_cap))
                 t_comp = perf()
@@ -2768,8 +2869,35 @@ class MainWindow(QWidget):
         self.smoothing_box.activated.connect(self._on_smoothing_activated)
         capture_row.addWidget(smoothing_label)
         capture_row.addWidget(self.smoothing_box)
-        self._sync_smoothing_enabled()
         layout.addLayout(capture_row)
+
+        # Color weighting + flash hold (screen colors)
+        color_row = QHBoxLayout()
+        color_label = QLabel("Colores:")
+        color_label.setStyleSheet("font-weight: bold;")
+        self.color_box = QComboBox()
+        self.color_box.addItems([label for label, _ in COLOR_OPTIONS])
+        self.color_box.setToolTip(
+            "Natural: el color promedio de cada zona, como siempre.\n"
+            "Vivos: los objetos de colores vivos pesan más que el fondo gris u oscuro,\n"
+            "así un objeto chico de color se ve en la tira en vez de perderse."
+        )
+        self.color_box.setCurrentIndex(COLOR_KEYS.index(self.controller.color_weighting))
+        self.color_box.activated.connect(self._on_color_activated)
+        color_row.addWidget(color_label)
+        color_row.addWidget(self.color_box, 1)
+        self.hold_checkbox = QCheckBox("Retener destellos")
+        self.hold_checkbox.setStyleSheet("color: #111827;")
+        self.hold_checkbox.setToolTip(
+            "La tira acepta ~3 cambios por segundo: un destello más corto que eso puede pasar\n"
+            "entre dos envíos y no verse. Con esta opción se envía igual, una vez.\n"
+            "(Modo «Películas y videos musicales».)"
+        )
+        self.hold_checkbox.setChecked(self.controller.hold_flashes)
+        self.hold_checkbox.toggled.connect(self._on_hold_toggled)
+        color_row.addWidget(self.hold_checkbox)
+        layout.addLayout(color_row)
+        self._sync_smoothing_enabled()
 
         # Brightness for dark videos (screen modes): minimum brightness + dark-scene lift
         light_row = QGridLayout()
@@ -3086,6 +3214,8 @@ class MainWindow(QWidget):
         self._fill_effect_box()
         self.effect_box.setEnabled(mode in (MODE_MUSIC, MODE_XMAS))
         self.palette_box.setEnabled(mode == MODE_MUSIC)
+        self.color_box.setEnabled(mode != MODE_XMAS)
+        self.hold_checkbox.setEnabled(mode == MODE_VIDEO)
 
     def _on_effect_activated(self, index):
         if self.controller.mode == MODE_XMAS:
@@ -3156,6 +3286,21 @@ class MainWindow(QWidget):
             save_tuning_key("dark_boost", float(self.boost_slider.value()))
         except Exception as e:
             log.warning("Could not save brightness controls: %s", e)
+
+    def _on_color_activated(self, index):
+        weighting = COLOR_KEYS[index]
+        self.controller.set_color_weighting(weighting)
+        try:
+            save_tuning_key("color_weighting", weighting)
+        except Exception as e:
+            log.warning("Could not save color weighting: %s", e)
+
+    def _on_hold_toggled(self, checked):
+        self.controller.set_hold_flashes(checked)
+        try:
+            save_tuning_key("hold_flashes", bool(checked))
+        except Exception as e:
+            log.warning("Could not save hold_flashes: %s", e)
 
     def _on_smoothing_activated(self, index):
         level = SMOOTHING_MODES[index]

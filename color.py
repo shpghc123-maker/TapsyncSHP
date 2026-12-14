@@ -65,6 +65,25 @@ OFF_STATE = (0, 1, 1, 0)
 # for a strip laid out as vertical lines that zigzag down and up across a wall
 COLUMN_COUNT = 12
 COLUMN_EDGES = tuple(f"col{i}" for i in range(1, COLUMN_COUNT + 1))
+# A column holds only 4-5 segments: the border filters above (blend radius 2, half-width
+# overlap, spill, 0.5 s trails) would mix most of the column into every segment, so
+# columns get their own, much lighter ones.
+COLUMN_BLEND = 0.0           # spatial blend of column segments (side weight a -> [a, 1-2a, a]; 0 = off)
+COLUMN_OVERLAP = 0.1         # window overlap of column segments (see segment_weights)
+COLUMN_SPREAD = 0.0          # spill of column segments, as a multiplier of SPREAD_TAPS (0 = off)
+COLUMN_TRAIL_S = 0.25        # longest trail (s) of a column segment (the sender caps trail_s with it)
+
+# "Colores: Vivos": saturated, bright pixels weigh more in a region's hue and saturation,
+# so a small vivid object is not washed out by the gray or dark picture around it
+COLOR_NATURAL, COLOR_VIVID = "natural", "vivid"
+COLOR_WEIGHTINGS = (COLOR_NATURAL, COLOR_VIVID)
+DEFAULT_COLOR_WEIGHTING = COLOR_NATURAL
+VIVID_GAIN = 8.0             # chromatic sums of a pixel are multiplied by 1 + VIVID_GAIN·(s·v)²
+
+
+def normalize_color_weighting(value):
+    value = str(value).strip().lower() if value is not None else ""
+    return value if value in COLOR_WEIGHTINGS else DEFAULT_COLOR_WEIGHTING
 
 _TWO_PI = 2.0 * np.pi
 _EPS = 1e-6
@@ -172,14 +191,20 @@ def smoothstep(x, lo, hi):
     return t * t * (3.0 - 2.0 * t)
 
 
-def pixel_features(h, s, v):
+def pixel_features(h, s, v, vivid=False):
     """(features (..., 6), bright mask): per-pixel accumulators
-    [cos(2πh)·c, sin(2πh)·c, c, bright, s·c, w] with c = w · chroma ramp."""
+    [cos(2πh)·c, sin(2πh)·c, c, bright, s·c, w] with c = w · chroma ramp.
+
+    ``vivid``: the chromatic accumulators (everything but bright and w) of each pixel
+    are multiplied by 1 + VIVID_GAIN·(s·v)², so vivid pixels dominate hue and saturation."""
     f32 = np.float32
     bright = v > f32(DARK_THRESH / 255.0)
     vote = smoothstep(v, f32(DIM_VOTE_LO / 255.0), f32(DIM_VOTE_HI / 255.0))
     w = f32(DIM_WEIGHT) + f32(1.0 - DIM_WEIGHT) * vote
-    c = w * smoothstep(s * v, f32(CHROMA_LO), f32(CHROMA_HI))
+    sv = s * v
+    c = w * smoothstep(sv, f32(CHROMA_LO), f32(CHROMA_HI))
+    if vivid:
+        c = c * (f32(1.0) + f32(VIVID_GAIN) * sv * sv)
     ang = h * f32(_TWO_PI)
     feats = np.empty(h.shape + (_N_FEATURES,), dtype=np.float32)
     feats[..., _F_COS] = np.cos(ang) * c
@@ -430,9 +455,16 @@ class SamplingPlan:
     STRIP_EDGES = EDGE_NAMES + ("center", "vcenter") + COLUMN_EDGES
 
     def __init__(self, frame_shape, device_plans, downsample=DOWNSAMPLE, spatial=SPATIAL_BLEND,
-                 overlap=SEG_OVERLAP, spread=()):
+                 overlap=SEG_OVERLAP, spread=(), column_spatial=COLUMN_BLEND,
+                 column_overlap=COLUMN_OVERLAP, column_spread=(), vivid=False):
+        """``spatial`` / ``overlap`` / ``spread`` apply to the borders and center lines,
+        ``column_*`` to the vertical columns (COLUMN_EDGES). ``vivid`` (also settable
+        between frames) selects the "Vivos" pixel weighting."""
         self.spatial = _kernel(spatial)
         self.spread = tuple(t for t in spread if t > 0)
+        self.column_spatial = _kernel(column_spatial)
+        self.column_spread = tuple(t for t in column_spread if t > 0)
+        self.vivid = bool(vivid)
         img_h, img_w = int(frame_shape[0]), int(frame_shape[1])
         self.frame_shape = (img_h, img_w)
         self.device_plans = tuple(device_plans)
@@ -506,6 +538,7 @@ class SamplingPlan:
         self._groups = []            # (edge, weights (n, length)) per group, in concatenation order
         self._device_groups = []     # per device: None or [(offset, seg_ids), ...]
         self._spans = []             # (offset, n) of every run of segments, for spatial blending
+        span_is_column = []
         seg_cells = []
         seg_counts = []              # weighted cell count of every segment
         for plan, groups in zip(self.device_plans, valid_groups):
@@ -514,13 +547,16 @@ class SamplingPlan:
                 continue
             entries = []
             for edge, seg_list, reverse in groups:
+                is_column = edge in COLUMN_EDGES
                 _, _, order = segment_bounds(len(seg_list), edge_len[edge], reverse)
-                weights = segment_weights(len(seg_list), edge_len[edge], overlap)
+                weights = segment_weights(len(seg_list), edge_len[edge],
+                                          column_overlap if is_column else overlap)
                 region = self._tiles[edge].cells()
                 if self._edge_axis[edge] == 1:
                     region = region.T          # (perp, length) for every edge
                 entries.append((len(seg_cells), tuple(seg_list[i] for i in order)))
                 self._spans.append((len(seg_cells), len(seg_list)))
+                span_is_column.append(is_column)
                 # Medians use every cell under the segment's (overlapping) window, unweighted
                 seg_cells += [region[:, row > 0].ravel() for row in weights]
                 seg_counts += (weights.sum(axis=1) * region.shape[0]).tolist()
@@ -528,6 +564,13 @@ class SamplingPlan:
             self._device_groups.append(entries)
         self._segs = _Batch.from_lists(seg_cells, sentinel) if seg_cells else None
         self._counts = np.array(whole_counts + seg_counts, dtype=np.float64)
+        # Filters per kind of run: (spans, kernel) for the spatial blend, (spans, taps) for the spill
+        line_spans = [sp for sp, col in zip(self._spans, span_is_column) if not col]
+        column_spans = [sp for sp, col in zip(self._spans, span_is_column) if col]
+        self._blend_sets = [(spans, k) for spans, k in ((line_spans, self.spatial),
+                                                        (column_spans, self.column_spatial)) if spans and k]
+        self._spread_sets = [(spans, t) for spans, t in ((line_spans, self.spread),
+                                                         (column_spans, self.column_spread)) if spans and t]
 
     def matches(self, frame_shape):
         return (int(frame_shape[0]), int(frame_shape[1])) == self.frame_shape
@@ -544,7 +587,7 @@ class SamplingPlan:
         for tile, out in self._tile_bufs:
             downsample_area_into(src, self.factor, out, tile.r0, tile.c0, tile.every, reverse_channels=bgr)
         h, s, v = rgb_to_hsv(self._buf)
-        feats, bright = pixel_features(h, s, v)
+        feats, bright = pixel_features(h, s, v, self.vivid)
 
         # Summed features for [4 borders, center (bulbs only)] + every strip segment.
         edge_vec = {e: self._tiles[e].view(feats).sum(axis=self._edge_axis[e]) for e in self._edges_used}
@@ -573,19 +616,21 @@ class SamplingPlan:
         on, h_deg, s_pct, v_pct = finalize(sums, self._counts, med_all_v, med_bright_v)
         # Whole regions (bulbs) keep the bright-fraction rule: mostly dark -> no color of their own
         on[:nw] = bright_gain(sums[:nw], self._counts[:nw])[0]
-        if self.spatial and self._spans:
+        if self._blend_sets:
             # Dim segments barely weigh, so a bright object keeps its brightness next to them
             gain = bright_gain(sums[nw:], self._counts[nw:])[1]
             presence = ((PRESENCE_DIM + (1.0 - PRESENCE_DIM) * gain)
                         * np.clip(v_pct[nw:] / PRESENCE_V, 0.0, 1.0))
-            h_seg, s_seg, v_seg = spatial_blend(on[nw:], h_deg[nw:], s_pct[nw:], v_pct[nw:],
-                                                self._spans, self.spatial,
-                                                presence)
+            # Runs never mix, so each set only rewrites its own spans
+            h_seg, s_seg, v_seg = h_deg[nw:], s_pct[nw:], v_pct[nw:]
+            for spans, kernel in self._blend_sets:
+                h_seg, s_seg, v_seg = spatial_blend(on[nw:], h_seg, s_seg, v_seg, spans, kernel, presence)
             h_deg, s_pct, v_pct = h_deg.copy(), s_pct.copy(), v_pct.copy()
             h_deg[nw:], s_pct[nw:], v_pct[nw:] = h_seg, s_seg, v_seg
-        if self.spread and self._spans:
-            h_seg, s_seg, v_seg = spread_light(h_deg[nw:], s_pct[nw:], np.where(on[nw:], v_pct[nw:], 0.0),
-                                               self._spans, self.spread)
+        if self._spread_sets:
+            h_seg, s_seg, v_seg = h_deg[nw:], s_pct[nw:], np.where(on[nw:], v_pct[nw:], 0.0)
+            for spans, taps in self._spread_sets:
+                h_seg, s_seg, v_seg = spread_light(h_seg, s_seg, v_seg, spans, taps)
             h_deg, s_pct, v_pct, on = h_deg.copy(), s_pct.copy(), v_pct.copy(), on.copy()
             h_deg[nw:], s_pct[nw:], v_pct[nw:], on[nw:] = h_seg, s_seg, v_seg, v_seg >= MIN_ON_V
         on = on.tolist()
@@ -765,6 +810,82 @@ def device_rows(colors, idx):
     return np.asarray([bulb], dtype=np.float32), np.zeros(1, dtype=bool)
 
 
+FLASH_MARGIN = 15.0          # points (0-100) by which a frame must outshine the current one to be held
+FLASH_WINDOW_S = 1.0         # recent frames the producer keeps for "Retener destellos"
+# Median row distance (hsv_distance) under which the picture after some scene cuts counts as
+# "back" to the one before them, i.e. the cuts were a flash. Looser than a cut (JUMP_D):
+# the video keeps moving during the flash; a real cut is usually much further away.
+FLASH_RETURN_D = 0.25
+
+
+def _flash_score(vals, off):
+    """(brightness, chroma) per row, in points 0-100 (off rows score 0)."""
+    v = np.where(off, 0.0, vals[..., 2])
+    return v, vals[..., 1] * v / 100.0
+
+
+def _flash_color(vals, off):
+    """(x, y, v) per row in points: chroma vector (s·v along the hue) and brightness."""
+    v, c = _flash_score(vals, off)
+    ang = vals[..., 0] * (_TWO_PI / 360.0)
+    return c * np.cos(ang), c * np.sin(ang), v
+
+
+def pick_flashes(current, history, shown=(), margin=FLASH_MARGIN):
+    """"Retener destellos": per row, the most striking of the frames shown since the last send.
+
+    ``current``: (vals (N, 3), off (N,)) of the newest frame; ``history``: list of such pairs
+    for the frames in between. A row is held when some frame beats the current one by
+    ``margin`` points in brightness or in saturation·brightness, and that frame's color is
+    at least ``margin`` away from every pair in ``shown`` (what was last sent: a flash
+    already on the device is not sent twice); it then takes the value of the frame that
+    beats it most. Returns (vals, off, held mask); with nothing held the current arrays
+    are returned unchanged.
+    """
+    vals, off = current
+    held = np.zeros(len(off), dtype=bool)
+    if not history:
+        return vals, off, held
+    hist_vals = np.stack([np.asarray(h[0], dtype=np.float64) for h in history])
+    hist_off = np.stack([np.asarray(h[1], dtype=bool) for h in history])
+    if hist_vals.shape[1:] != np.shape(vals):
+        return vals, off, held
+    hv, hc = _flash_score(hist_vals, hist_off)
+    cv, cc = _flash_score(np.asarray(vals, dtype=np.float64), np.asarray(off, dtype=bool))
+    gain = np.maximum(hv - cv, hc - cc)
+    hx, hy, _ = _flash_color(hist_vals, hist_off)
+    for ref in shown:
+        if ref is None or np.shape(ref[0]) != np.shape(vals):
+            continue
+        ref_vals, ref_off = ref
+        rx, ry, rv = _flash_color(np.asarray(ref_vals, dtype=np.float64), np.asarray(ref_off, dtype=bool))
+        seen = np.maximum(np.abs(hv - rv), np.hypot(hx - rx, hy - ry)) < margin
+        gain = np.where(seen, -np.inf, gain)
+    best = np.argmax(gain, axis=0)
+    rows = np.arange(len(off))
+    held = gain[best, rows] >= margin
+    if not held.any():
+        return vals, off, held
+    vals = np.array(vals, dtype=np.float64)
+    off = np.array(off, dtype=bool)
+    vals[held] = hist_vals[best[held], rows[held]]
+    off[held] = hist_off[best[held], rows[held]]
+    return vals, off, held
+
+
+def same_scene(a, b, threshold=FLASH_RETURN_D):
+    """True when two row sets (vals (N, 3), off (N,)) show the same picture: their median
+    row distance (hsv_distance) is below ``threshold``. False if either is missing."""
+    if a is None or b is None or np.shape(a[0]) != np.shape(b[0]):
+        return False
+    rows = []
+    for vals, off in (a, b):
+        r = np.array(vals, dtype=np.float64).reshape(-1, 3)
+        r[np.asarray(off, dtype=bool), 2] = 0.0
+        rows.append(r)
+    return bool(np.median(hsv_distance(*rows)) < threshold)
+
+
 class JumpTracker:
     """Finds abrupt changes (scene cuts, flashes) at the capture rate.
 
@@ -837,7 +958,8 @@ class AdaptiveSmoother:
 
     def __init__(self, tau=SMOOTHING_TAU[DEFAULT_SMOOTHING], reset_s=SMOOTH_RESET_S, trail=0.0):
         self.tau = float(tau)
-        self.trail = float(trail)   # seconds to fall to ~10 %; 0 = no trails
+        # Seconds to fall to ~10 %; 0 = no trails. A number, or one value per row (N,)
+        self.trail = trail
         self.reset_s = float(reset_s)
         self.reset()
 
@@ -849,13 +971,16 @@ class AdaptiveSmoother:
         self.off = None
         self.ramping = False
 
-    def update(self, target_hsv: np.ndarray, off=None, now=None, jump=None, cut=False) -> np.ndarray:
+    def update(self, target_hsv: np.ndarray, off=None, now=None, jump=None, cut=False,
+               force=None) -> np.ndarray:
         """Advance one step towards ``target_hsv`` and return the smoothed (N, 3) float array.
 
         ``off``: optional bool mask (N,) of rows in the off state; defaults to v == 0.
         ``now``: optional timestamp (seconds, perf_counter clock) for testing.
         ``jump``: optional bool mask (N,) of rows that must reach the target at once.
         ``cut``: a scene cut happened: no row leaves a trail.
+        ``force``: optional bool mask (N,) of rows set to the target exactly, trail or not
+        (held flashes).
         """
         target = np.array(target_hsv, dtype=np.float64).reshape(-1, 3)
         off = target[:, 2] <= 0 if off is None else np.asarray(off, dtype=bool).reshape(-1)
@@ -871,11 +996,15 @@ class AdaptiveSmoother:
         else:
             state = self._state.copy()
             jump = np.zeros(len(target), dtype=bool) if jump is None else np.asarray(jump, dtype=bool).reshape(-1)
+            force = (np.zeros(len(target), dtype=bool) if force is None
+                     else np.asarray(force, dtype=bool).reshape(-1))
+            trail = np.broadcast_to(np.asarray(self.trail, dtype=np.float64), (len(target),))
             drop = state[:, 2] - target[:, 2]
-            if cut or self.trail <= 0.0:
+            if cut or not np.any(trail > 0.0):
                 trailing = np.zeros(len(target), dtype=bool)
             else:
-                trailing = (self._trailing & (drop > TRAIL_DONE)) | (jump & (drop > TRAIL_DROP))
+                trailing = (((self._trailing & (drop > TRAIL_DONE)) | (jump & (drop > TRAIL_DROP)))
+                            & (trail > 0.0) & ~force)
             # A trail keeps its color until it gets close to what is behind it
             keep = trailing & (drop > TRAIL_DROP)
             target[keep, :2] = state[keep, :2]
@@ -892,10 +1021,10 @@ class AdaptiveSmoother:
             dsv = target[:, 1:3] - state[:, 1:3]
             dt = min(max(now - self._last, 0.0), SMOOTH_MAX_DT)
             tau = self.tau / (1.0 + hsv_distance(state, target) / SMOOTH_ERR_REF)
-            tau = np.where(trailing, np.maximum(self.trail / TRAIL_TAUS, _EPS), tau)
+            tau = np.where(trailing, np.maximum(trail / TRAIL_TAUS, _EPS), tau)
             alpha = 1.0 - np.exp(-dt / tau)
             residual = np.maximum(np.abs(dh), np.abs(dsv).max(axis=1)) * (1.0 - alpha)
-            snap = (residual < SMOOTH_SNAP) | (jump & ~trailing)
+            snap = (residual < SMOOTH_SNAP) | (jump & ~trailing) | force
             self._trailing = trailing
             blended = np.empty_like(target)
             blended[:, 0] = (state[:, 0] + alpha * dh) % 360.0
