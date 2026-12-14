@@ -18,6 +18,7 @@ Highlights:
 import asyncio
 import collections
 import ctypes
+import dataclasses
 import json
 import logging
 import logging.handlers
@@ -121,7 +122,7 @@ from music import (
 from xmas import DEFAULT_SCENE, SCENE_KEYS, SCENES, ChristmasLights, normalize_scene
 
 # Newer tapo releases renamed SegmentEffectType.None to NONE
-APP_VERSION = "5.6"
+APP_VERSION = "5.7"
 
 SEGMENT_EFFECT_NONE = getattr(SegmentEffectType, "None", None) or SegmentEffectType.NONE
 
@@ -201,6 +202,16 @@ def setup_logging():
 # -----------------------------
 
 GAMMA_MIN, GAMMA_MAX = 0.5, 3.0
+# "Respuesta" (send policy of the screen modes, see ResponseProfile)
+RESPONSE_FAST, RESPONSE_BALANCED, RESPONSE_SMOOTH = "fast", "balanced", "smooth"
+RESPONSES = (RESPONSE_FAST, RESPONSE_BALANCED, RESPONSE_SMOOTH)
+DEFAULT_RESPONSE = RESPONSE_BALANCED
+
+
+def normalize_response(value):
+    value = str(value).strip().lower() if value is not None else ""
+    return value if value in RESPONSES else DEFAULT_RESPONSE
+
 TRAIL_MAX_S, SPREAD_MAX = 3.0, 2.0
 COLUMN_BLEND_MAX, COLUMN_OVERLAP_MAX = 0.45, 0.5
 SOFT_MAX_S, SOFT_BLUR_MAX = 10.0, 10.0
@@ -232,6 +243,7 @@ DEFAULT_TUNING = {
     "column_trail_s": COLUMN_TRAIL_S,  # trail cap (s): columns use min(trail_s, this)
     "hold_flashes": True,   # "Retener destellos": what flashes between two sends is still sent
     "color_weighting": DEFAULT_COLOR_WEIGHTING,  # "natural" | "vivid" ("Colores: Natural / Vivos")
+    "response": DEFAULT_RESPONSE,  # "fast" | "balanced" | "smooth" ("Respuesta"; smooth = as before 5.7)
     # Experimental: strips fade between frames by themselves. Slower (~300 vs ~244 ms per frame
     # on an L930) and it did not make motion look smoother.
     "hw_transition": False,
@@ -346,6 +358,9 @@ def load_tuning():
             continue
         if key == "color_weighting":
             tuning[key] = normalize_color_weighting(raw.get(key, default))
+            continue
+        if key == "response":
+            tuning[key] = normalize_response(raw.get(key, default))
             continue
         if isinstance(default, bool):
             value = raw.get(key, default)
@@ -635,6 +650,7 @@ class LoopStats:
         self.interval = interval
         self._lock = threading.Lock()
         self.backend = "-"  # capture backend in use (persists across reports)
+        self._urgent_wait = None  # ms, last urgent send (persists across reports)
         self._reset(time.perf_counter())
 
     def _reset(self, now):
@@ -678,6 +694,11 @@ class LoopStats:
             if error:
                 self.errors += 1
 
+    def add_urgent_wait(self, ms):
+        """Device task: an urgent change (cut, jump, flash) waited this long before its send."""
+        with self._lock:
+            self._urgent_wait = ms
+
     def add_skip(self):
         """Device task: a frame was not sent because nothing changed noticeably."""
         with self._lock:
@@ -706,7 +727,11 @@ class LoopStats:
             ]
             for ip, samples in self.send_ms.items():
                 hz = len(samples) / elapsed if elapsed > 0 else 0.0
-                parts.append(f"send {ip}={fmt(samples)}@{hz:.1f}Hz")
+                # One request in flight per device: the summed send time is the channel's busy time
+                busy = min(100.0, sum(samples) / (elapsed * 10.0)) if elapsed > 0 else 0.0
+                parts.append(f"send {ip}={fmt(samples)}@{hz:.1f}Hz busy={busy:.0f}%")
+            if self._urgent_wait is not None:
+                parts.append(f"urgent_wait={self._urgent_wait:.0f}ms")
             parts.append(f"age={fmt(self.age_ms)}")
             parts.append(f"loop={fmt(self.loop_ms)}")
             parts.append(f"drop={drop_rate:.0f}%")
@@ -810,6 +835,69 @@ def payload_changed(prev, new, hue_eps, sv_eps):
     dv = np.abs(a[:, 2] - b[:, 2])
     v_eps = np.minimum(sv_eps, np.maximum(1.0, 0.1 * np.maximum(a[:, 2], b[:, 2])))
     return bool(dh.max() >= hue_eps or ds.max() >= sv_eps or np.any(dv >= v_eps))
+
+
+# "Respuesta": an L930 takes one write at a time (~0.4 s each). Sending every small step of a
+# slow scene keeps it busy nearly all the time, so a scene cut waits for the write in flight.
+# Outside "Suave", only urgent changes go out at once; gradual ones wait until they add up.
+URGENT_JUMP_ROWS = 3   # abrupt changes (JumpTracker) in this many rows at once = urgent
+URGENT_SAT = 40        # a hue change is urgent only between colors at least this saturated
+
+
+@dataclasses.dataclass(frozen=True)
+class ResponseProfile:
+    """Send policy of the screen modes (LED units: percent, degrees, seconds)."""
+    urgent_v: float      # brightness change in some row that is sent at once
+    urgent_h: float      # hue change (saturated rows) that is sent at once
+    gradual_v: float     # otherwise: accumulated change needed to send ...
+    gradual_h: float
+    gradual_s: float
+    max_s: float         # ... or this long since the last send (any change left is sent then)
+    keepalive_s: float   # resend an unchanged picture at most this often
+
+
+# "smooth" has no profile: every change is sent as before 5.7
+RESPONSE_PROFILES = {
+    RESPONSE_BALANCED: ResponseProfile(15.0, 25.0, 6.0, 10.0, 10.0, 2.0, 4.0),
+    RESPONSE_FAST: ResponseProfile(15.0, 25.0, 10.0, 18.0, 15.0, 4.0, 6.0),
+}
+
+
+def change_size(prev, new):
+    """Largest per-row change between two payloads ((values Nx3, off N) each), as
+    (brightness, hue, saturation, hue between saturated colors). Off rows count as black."""
+    prev_vals, prev_off = prev
+    new_vals, new_off = new
+    va = np.where(prev_off, 0.0, prev_vals[:, 2])
+    vb = np.where(new_off, 0.0, new_vals[:, 2])
+    dv = float(np.abs(va - vb).max()) if len(va) else 0.0
+    lit = ~prev_off & ~new_off & (np.maximum(va, vb) >= LOW_V_HUE_IGNORE)
+    if not np.any(lit):
+        return dv, 0.0, 0.0, 0.0
+    a, b = prev_vals[lit], new_vals[lit]
+    dh = np.abs(a[:, 0] - b[:, 0]) % 360.0
+    dh = np.minimum(dh, 360.0 - dh)
+    ds = np.abs(a[:, 1] - b[:, 1])
+    sat = np.minimum(a[:, 1], b[:, 1]) >= URGENT_SAT
+    return dv, float(dh.max()), float(ds.max()), float(dh[sat].max()) if np.any(sat) else 0.0
+
+
+def send_decision(profile, prev, new, eps, urgent=False, since_last_s=0.0):
+    """(send, urgent) for a candidate payload. ``profile`` None = "Suave": exactly
+    payload_changed. Otherwise urgent changes (``urgent`` from cuts / jumps / held
+    flashes, or a big change in some row) are sent at once, gradual ones only once they
+    reach the profile's thresholds or ``max_s`` has passed since the last send."""
+    if profile is None or prev is None or prev[0].shape != new[0].shape:
+        return payload_changed(prev, new, *eps), bool(urgent)
+    dv, dh, ds, dh_sat = change_size(prev, new)
+    if urgent or dv >= profile.urgent_v or dh_sat >= profile.urgent_h:
+        return payload_changed(prev, new, *eps), True
+    if dv >= profile.gradual_v or dh >= profile.gradual_h or ds >= profile.gradual_s:
+        return True, False
+    if since_last_s >= profile.max_s:
+        # The rest of a fade: whatever is left, so it ends exactly on its final value
+        return payload_changed(prev, new, RAMP_HUE_EPS, RAMP_SV_EPS), False
+    return False, False
 
 
 class LatestFrame:
@@ -1794,6 +1882,10 @@ MODE_OPTIONS = [
 MODE_KEYS = [mode for _, mode in MODE_OPTIONS]
 assert set(MODE_KEYS) == set(MODES)
 
+RESPONSE_OPTIONS = [("Rápida", RESPONSE_FAST), ("Equilibrada", RESPONSE_BALANCED), ("Suave", RESPONSE_SMOOTH)]
+RESPONSE_KEYS = [key for _, key in RESPONSE_OPTIONS]
+assert set(RESPONSE_KEYS) == set(RESPONSES)
+
 COLOR_OPTIONS = [("Natural", "natural"), ("Vivos", "vivid")]
 COLOR_KEYS = [key for _, key in COLOR_OPTIONS]
 assert set(COLOR_KEYS) == set(COLOR_WEIGHTINGS)
@@ -1970,6 +2062,10 @@ class AmbilightController(QObject):
         # Read by every device_sender iteration / every captured frame
         self.hold_flashes = tuning["hold_flashes"]
         self.color_weighting = tuning["color_weighting"]
+        self.response = tuning["response"]
+
+    def set_response(self, response):
+        self.response = normalize_response(response)
 
     def set_hold_flashes(self, enabled):
         self.hold_flashes = bool(enabled)
@@ -2279,11 +2375,23 @@ class AmbilightController(QObject):
             frame_rows = {}     # version -> (values, off) cache of the kept frames
             cut_pending = True  # a scene cut not shown yet: the next send must not fade
             seen_cuts = 0
+            # "Respuesta": capture time of the oldest urgent change not sent yet, and whether
+            # a gradual change is being held back (it is sent by profile.max_s at the latest)
+            urgent_since = None
+            held_back = False
             frame_ready = bus.subscribe(asyncio.get_running_loop())
             while not stop_event.is_set():
                 wait_s = 0.5
+                profile = (RESPONSE_PROFILES.get(self.response)
+                           if self.mode in (MODE_VIDEO, MODE_SOFT) else None)
+                keep_s = keepalive_s
+                if profile:
+                    # Longer, but well under the "not responding" notice, which needs sends
+                    keep_s = max(keepalive_s, min(profile.keepalive_s, DEVICE_LOST_S / 2.0))
                 if latest is not None:
-                    next_due = retry_at if entry["failures"] else last_sent_at + keepalive_s
+                    next_due = retry_at if entry["failures"] else last_sent_at + keep_s
+                    if held_back and profile is not None and not entry["failures"]:
+                        next_due = min(next_due, last_sent_at + profile.max_s)
                     animating = (smoother.ramping or soft_smoother.ramping
                                  or self.mode in (MODE_MUSIC, MODE_XMAS))
                     if animating and not entry["failures"]:
@@ -2423,11 +2531,25 @@ class AmbilightController(QObject):
                 vals[:, 0] = np.rint(vals[:, 0]) % 360.0
                 vals[:, 1:3] = np.clip(np.rint(vals[:, 1:3]), 1.0, 100.0)
                 vec = (vals.astype(np.float32), off)
-                keepalive_due = perf() - last_sent_at >= keepalive_s
-                if not keepalive_due and not payload_changed(last_sent, vec, *eps):
+                if screen_mode and urgent_since is None and (
+                        new_cut or held is not None
+                        or (jump is not None and int(np.count_nonzero(jump)) >= URGENT_JUMP_ROWS)):
+                    urgent_since = colors.captured_at
+                since_last = perf() - last_sent_at
+                keepalive_due = since_last >= keep_s
+                send, urgent = send_decision(profile if screen_mode else None, last_sent, vec, eps,
+                                             urgent_since is not None, since_last)
+                if urgent and urgent_since is None:
+                    urgent_since = colors.captured_at
+                if not keepalive_due and not send:
+                    if urgent:
+                        urgent_since = None        # nothing to show after all
+                    held_back = profile is not None and payload_changed(
+                        last_sent, vec, RAMP_HUE_EPS, RAMP_SV_EPS)
                     if is_new:
                         stats.add_skip()
                     continue
+                held_back = False
 
                 # Smoothing "Off" means no fading at all, not even by the strip
                 if music or festive:
@@ -2439,6 +2561,9 @@ class AmbilightController(QObject):
                 make_request = build_payload(entry, idx, *vec, transition)
                 t0 = perf()
                 age_ms = (t0 - colors.captured_at) * 1000.0
+                if urgent_since is not None:
+                    stats.add_urgent_wait((t0 - urgent_since) * 1000.0)
+                    urgent_since = None
                 try:
                     await make_request()
                     stats.add_send(ip, (perf() - t0) * 1000.0, age_ms)
@@ -2871,8 +2996,28 @@ class MainWindow(QWidget):
         capture_row.addWidget(self.smoothing_box)
         layout.addLayout(capture_row)
 
-        # Color weighting + flash hold (screen colors)
+        # Send policy + color weighting + flash hold (screen colors)
         color_row = QHBoxLayout()
+        response_label = QLabel("Respuesta:")
+        response_label.setStyleSheet("font-weight: bold;")
+        self.response_box = QComboBox()
+        self.response_box.addItems([label for label, _ in RESPONSE_OPTIONS])
+        self.response_box.setToolTip(
+            "La tira acepta un cambio por vez (~0,4 s cada uno): si está ocupada, un corte de\n"
+            "escena espera a que termine el cambio anterior.\n"
+            "Rápida: los cortes, saltos y destellos salen al instante; los cambios lentos solo\n"
+            "cuando suman 10 de brillo, 18° de tono o 15 de saturación (o cada 4 s). La tira\n"
+            "queda libre casi siempre: el menor retraso en los cortes; los fundidos van a pasos.\n"
+            "Equilibrada: igual, pero los cambios lentos salen al sumar 6 de brillo, 10° o 10\n"
+            "de saturación (o cada 2 s).\n"
+            "Suave: manda cada pasito de los fundidos, como hasta la 5.6 (la tira siempre\n"
+            "ocupada: los cortes esperan más).\n"
+            "No cambia el «Smoothing» ni las estelas. Modos «Películas» e «Imágenes suaves»."
+        )
+        self.response_box.setCurrentIndex(RESPONSE_KEYS.index(self.controller.response))
+        self.response_box.activated.connect(self._on_response_activated)
+        color_row.addWidget(response_label)
+        color_row.addWidget(self.response_box)
         color_label = QLabel("Colores:")
         color_label.setStyleSheet("font-weight: bold;")
         self.color_box = QComboBox()
@@ -3215,6 +3360,7 @@ class MainWindow(QWidget):
         self.effect_box.setEnabled(mode in (MODE_MUSIC, MODE_XMAS))
         self.palette_box.setEnabled(mode == MODE_MUSIC)
         self.color_box.setEnabled(mode != MODE_XMAS)
+        self.response_box.setEnabled(mode in (MODE_VIDEO, MODE_SOFT))
         self.hold_checkbox.setEnabled(mode == MODE_VIDEO)
 
     def _on_effect_activated(self, index):
@@ -3286,6 +3432,14 @@ class MainWindow(QWidget):
             save_tuning_key("dark_boost", float(self.boost_slider.value()))
         except Exception as e:
             log.warning("Could not save brightness controls: %s", e)
+
+    def _on_response_activated(self, index):
+        response = RESPONSE_KEYS[index]
+        self.controller.set_response(response)
+        try:
+            save_tuning_key("response", response)
+        except Exception as e:
+            log.warning("Could not save response: %s", e)
 
     def _on_color_activated(self, index):
         weighting = COLOR_KEYS[index]

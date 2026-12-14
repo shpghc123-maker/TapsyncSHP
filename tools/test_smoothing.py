@@ -282,7 +282,9 @@ def test_sender():
     check(bool(sent) and all(x[3] == 0 for x in sent), "never fades")
 
     print("Sender, soft mode:")
-    sent = run_sender({"smoothing": "off", "hw_transition": False, "mode": ts.MODE_SOFT}, seconds=8.0)
+    # "Respuesta: Suave" sends every step (the other options send fades in coarser steps)
+    sent = run_sender({"smoothing": "off", "hw_transition": False, "mode": ts.MODE_SOFT,
+                       "response": "smooth"}, seconds=8.0)
     check_common(sent)
     v = [x[2][2] for x in sent]
     check(max(abs(np.diff(v))) <= 4 and v[-1] <= 8, f"even the cut is gradual: {v}")
@@ -290,7 +292,7 @@ def test_sender():
     check(len(sent) > 5, "switching mode while running keeps sending")
 
     print("Sender, plain segment colors (hw_transition off):")
-    sent = run_sender({"smoothing": "high", "hw_transition": False})
+    sent = run_sender({"smoothing": "high", "hw_transition": False, "response": "smooth"})
     check_common(sent)
     check(all(x[3] is None and len(x[2]) == 4 for x in sent), "uses the segment command")
     v = [x[2][2] for x in sent]
