@@ -118,7 +118,9 @@ class Dev:
 def run(frame_at, seconds, **tuning):
     """Run the app on a fake strip with the zigzag mapping; ``frame_at(t)`` gives the picture
     ``t`` seconds after the start. Returns (start time, [(send time, 50 states), ...])."""
-    import TapoSync as ts
+    import engine
+    import gui
+    import settings
 
     sent = []
 
@@ -143,20 +145,20 @@ def run(frame_at, seconds, **tuning):
         def close(self):
             pass
 
-    saved = ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning
-    ts.ApiClient, ts.get_credentials = Client, lambda: ("a@b.c", "fake")
-    ts.capture.create_capture = lambda *_: Cap()
-    ts.load_tuning = lambda: {**ts.DEFAULT_TUNING, **tuning}
+    saved = engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning
+    engine.ApiClient, engine.get_credentials = Client, lambda: ("a@b.c", "fake")
+    settings.capture.create_capture = lambda *_: Cap()
+    engine.load_tuning = lambda: {**settings.DEFAULT_TUNING, **tuning}
     try:
-        app = ts.QApplication.instance() or ts.QApplication([])  # noqa: F841
-        ctl = ts.AmbilightController()
+        app = gui.QApplication.instance() or gui.QApplication([])  # noqa: F841
+        ctl = engine.AmbilightController()
         # The whole picture must reach the strip (auto black bars would crop dark edges)
-        ctl.set_letterbox({"mode": ts.letterbox.MODE_OFF})
+        ctl.set_letterbox({"mode": settings.letterbox.MODE_OFF})
         ctl.start([{"ip": "10.0.0.1", "type": "L930", "edge": "all", "mappings": MAPPINGS}])
         time.sleep(seconds)
         ctl.stop(join=True)
     finally:
-        ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning = saved
+        engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning = saved
     return t0[0], sent
 
 
@@ -333,22 +335,24 @@ def test_flashes():
 
 def test_window():
     print("Window:")
-    import TapoSync as ts
+    import engine
+    import gui
+    import settings
 
     path = os.path.join(tempfile.mkdtemp(), "cfg.json")
     with open(path, "w") as f:
         json.dump({"devices": [{"ip": "1.2.3.4", "type": "L930", "mappings": MAPPINGS}],
                    "tuning": {"mode": "video", "column_overlap": 9, "column_trail_s": -1}}, f)
-    ts.CONFIG_FILE = path
-    tuning = ts.load_tuning()
+    settings.CONFIG_FILE = path
+    tuning = engine.load_tuning()
     check(tuning["hold_flashes"] is True and tuning["color_weighting"] == "natural",
           "defaults: Retener destellos on, Colores Natural")
-    check(tuning["column_overlap"] == ts.COLUMN_OVERLAP_MAX and tuning["column_trail_s"] == color.COLUMN_TRAIL_S
+    check(tuning["column_overlap"] == settings.COLUMN_OVERLAP_MAX and tuning["column_trail_s"] == color.COLUMN_TRAIL_S
           and tuning["column_blend"] == 0.0 and tuning["column_spread"] == 0.0,
           "column filters: defaults and limits")
-    app = ts.QApplication.instance() or ts.QApplication([])
-    ctl = ts.AmbilightController()
-    win = ts.MainWindow(ctl, None)
+    app = gui.QApplication.instance() or gui.QApplication([])
+    ctl = engine.AmbilightController()
+    win = gui.MainWindow(ctl, None)
     check(win.color_box.currentText() == "Natural" and win.hold_checkbox.isChecked()
           and win.hold_checkbox.text() == "Retener destellos", "the controls show the saved values")
     win.color_box.setCurrentIndex(1)
@@ -359,10 +363,10 @@ def test_window():
     with open(path) as f:
         saved = json.load(f)["tuning"]
     check(saved.get("color_weighting") == "vivid" and saved.get("hold_flashes") is False, "and they are saved")
-    win._on_mode_activated(ts.MODE_KEYS.index("soft"))
+    win._on_mode_activated(gui.MODE_KEYS.index("soft"))
     check(not win.hold_checkbox.isEnabled() and win.color_box.isEnabled(), "Retener destellos only in the video mode")
-    win._on_mode_activated(ts.MODE_KEYS.index("video"))
-    ctl2 = ts.AmbilightController()
+    win._on_mode_activated(gui.MODE_KEYS.index("video"))
+    ctl2 = engine.AmbilightController()
     check(ctl2.color_weighting == "vivid" and ctl2.hold_flashes is False, "reloaded on the next start")
     win.close()
 

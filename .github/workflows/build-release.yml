@@ -1,9 +1,12 @@
 name: Build & Release
 
+# Every push / pull request: lint + checks. A "v*" tag also builds the exe and
+# the installer and attaches both to a GitHub Release.
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
 
 permissions:
   contents: write
@@ -17,27 +20,36 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt ruff
 
-      - name: Build with PyInstaller
-        run: pyinstaller TapoSync.spec
+      - name: Lint
+        run: ruff check .
 
-      - name: Create release archive
-        run: Compress-Archive -Path dist/TapoSync/* -DestinationPath TapoSync-Windows.zip
+      - name: Tests
+        run: python tools/run_tests.py
+
+      - name: Build exe
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: pyinstaller --clean --noconfirm TapsyncHP.spec
+
+      - name: Build installer
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: TapoSync-Windows
-          path: TapoSync-Windows.zip
+        run: |
+          choco install innosetup -y --no-progress
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DSourceDir=dist\TapsyncHP" installer.iss
+          Compress-Archive -Path dist/TapsyncHP/* -DestinationPath "dist/TapsyncHP-$version-portable.zip"
 
       - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: TapoSync-Windows.zip
+          files: |
+            dist/TapsyncHP-*-Setup.exe
+            dist/TapsyncHP-*-portable.zip
           generate_release_notes: true

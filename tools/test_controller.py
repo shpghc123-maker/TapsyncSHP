@@ -29,7 +29,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtCore import QCoreApplication, Qt  # noqa: E402
 
 import discovery  # noqa: E402
-import TapoSync as ts  # noqa: E402
+import engine  # noqa: E402
+import settings  # noqa: E402
 
 _failures = []
 DIRECT = Qt.ConnectionType.DirectConnection
@@ -213,30 +214,30 @@ def wait_idle(controller, timeout=15.0):
 def run_config_checks(tmp):
     print("config:")
     path = os.path.join(tmp, "cfg.json")
-    ts.CONFIG_FILE = path
+    settings.CONFIG_FILE = path
 
     with open(path, "w") as f:
         json.dump([{"ip": "1.2.3.4", "type": "L930", "position": "top"}, {"ip": "1.2.3.5"}], f)
-    devices, monitor = ts.load_config()
+    devices, monitor = settings.load_config()
     check(len(devices) == 2 and monitor == 0, "original flat-list format loads")
     check(devices[0]["mappings"] == [{"start": 0, "end": 49, "edge": "top"}], "old strip position -> mapping")
     check(devices[1]["type"] == "Generic" and devices[1]["edge"] == "all", "missing fields get defaults")
 
     with open(path, "w") as f:
         json.dump({"monitor": 1, "devices": [{"ip": "1.2.3.4", "type": "L530"}]}, f)
-    devices, monitor = ts.load_config()
+    devices, monitor = settings.load_config()
     check(monitor == 1 and devices[0]["ip"] == "1.2.3.4", "monitor + devices format loads")
-    check(ts.load_show_stats() == ts.DEFAULT_CONFIG["show_stats"], "show_stats default")
-    check(ts.load_letterbox() == ts.DEFAULT_CONFIG["letterbox"], "letterbox default (auto)")
-    check(ts.load_capture() == ts.DEFAULT_CONFIG["capture"], "capture default")
-    check(ts.load_tuning() == ts.DEFAULT_CONFIG["tuning"], "tuning defaults")
+    check(settings.load_show_stats() == settings.DEFAULT_CONFIG["show_stats"], "show_stats default")
+    check(settings.load_letterbox() == settings.DEFAULT_CONFIG["letterbox"], "letterbox default (auto)")
+    check(settings.load_capture() == settings.DEFAULT_CONFIG["capture"], "capture default")
+    check(engine.load_tuning() == settings.DEFAULT_CONFIG["tuning"], "tuning defaults")
 
-    ts.save_smoothing("high")
+    settings.save_smoothing("high")
     with open(path) as f:
         data = json.load(f)
     check(data["monitor"] == 1 and len(data["devices"]) == 1 and data["tuning"]["smoothing"] == "high",
           "saving one key keeps the rest")
-    ts.save_config(data["devices"], 0)
+    settings.save_config(data["devices"], 0)
     with open(path) as f:
         data = json.load(f)
     check(data["tuning"]["smoothing"] == "high" and "letterbox" in data and "capture" in data,
@@ -244,7 +245,7 @@ def run_config_checks(tmp):
 
     with open(path, "w") as f:
         f.write("{ not json")
-    check(ts.load_config() == ([], 0), "corrupt file -> empty config")
+    check(settings.load_config() == ([], 0), "corrupt file -> empty config")
 
 
 def run_connect_checks():
@@ -261,13 +262,13 @@ def run_connect_checks():
     NET.reset()
     for typ in ("L930", "L530", "Generic"):
         try:
-            dev = asyncio.run(ts.connect_device(ModernClient(), typ, "10.0.0.50"))
+            dev = asyncio.run(engine.connect_device(ModernClient(), typ, "10.0.0.50"))
             ok = isinstance(dev, FakeDevice)
         except Exception as e:
             ok = False
             print(f"       {typ}: {e!r}")
         check(ok, f"{typ} connects with a client without generic()")
-    check(isinstance(asyncio.run(ts.connect_device(FakeClient(), "Generic", "10.0.0.51")), FakeDevice),
+    check(isinstance(asyncio.run(engine.connect_device(FakeClient(), "Generic", "10.0.0.51")), FakeDevice),
           "Generic connects on older tapo (generic() available)")
 
 
@@ -282,7 +283,7 @@ def run_cycle_checks(controller, events):
         t0 = time.monotonic()
         controller.stop(join=True)
         worst = max(worst, time.monotonic() - t0)
-    check(worst <= ts.STOP_JOIN_TIMEOUT_S + 0.3, f"stop(join=True) blocked at most {worst:.2f} s")
+    check(worst <= engine.STOP_JOIN_TIMEOUT_S + 0.3, f"stop(join=True) blocked at most {worst:.2f} s")
     check(wait_idle(controller), "worker finished after the last Stop")
     time.sleep(0.2)
     extra = [t.name for t in threading.enumerate() if t.ident not in baseline]
@@ -314,28 +315,28 @@ def run_shutdown_checks(controller):
     wait_until(lambda: NET.sends.get(BULB, 0) > 0, 5)
     t0 = time.monotonic()
     controller.stop(join=True)
-    check(time.monotonic() - t0 <= ts.STOP_JOIN_TIMEOUT_S + 0.3, "stop(join=True) bounded with a hanging off()")
-    check(wait_until(lambda: not controller.is_busy(), ts.DEVICE_OFF_TIMEOUT_S + 6), "worker ends despite hang")
+    check(time.monotonic() - t0 <= engine.STOP_JOIN_TIMEOUT_S + 0.3, "stop(join=True) bounded with a hanging off()")
+    check(wait_until(lambda: not controller.is_busy(), engine.DEVICE_OFF_TIMEOUT_S + 6), "worker ends despite hang")
     check(NET.state.get(BULB) == "off", "healthy device still switched off")
 
 
 def run_outage_checks(controller, events):
-    print(f"one device down (DEVICE_LOST_S={ts.DEVICE_LOST_S}):")
+    print(f"one device down (DEVICE_LOST_S={engine.DEVICE_LOST_S}):")
     NET.reset()
     controller.start(CONFIG, 0)
     check(wait_until(lambda: NET.sends.get(BULB, 0) > 0 and NET.sends.get(STRIP, 0) > 0, 5), "both devices sending")
     t_down = time.monotonic()
     NET.offline.add(BULB)
     strip_before = NET.sends.get(STRIP, 0)
-    ok = wait_until(lambda: events.find(f"Device {BULB} not responding", t_down), ts.DEVICE_LOST_S + 3)
+    ok = wait_until(lambda: events.find(f"Device {BULB} not responding", t_down), engine.DEVICE_LOST_S + 3)
     t_warn = time.monotonic() - t_down
     check(ok, f"'not responding' notice after {t_warn:.1f} s")
     hits = events.find(f"Device {BULB} not responding", t_down)
     check(bool(hits) and not hits[0][2], "notice is non-blocking (not an error)")
     connects_before = NET.connects.get(BULB, 0)
-    time.sleep(3 * ts.DEVICE_RETRY_S + 0.5)
+    time.sleep(3 * engine.DEVICE_RETRY_S + 0.5)
     retries = NET.connects.get(BULB, 0) - connects_before
-    check(2 <= retries <= 4, f"reconnect attempts every {ts.DEVICE_RETRY_S} s ({retries} in {3 * ts.DEVICE_RETRY_S:.0f} s)")
+    check(2 <= retries <= 4, f"reconnect attempts every {engine.DEVICE_RETRY_S} s ({retries} in {3 * engine.DEVICE_RETRY_S:.0f} s)")
     check(NET.sends.get(STRIP, 0) >= strip_before + 2, "the other device keeps being updated (keep-alive at least)")
     check(not events.find(f"Device {STRIP} not responding", t_down), "no notice for the healthy device")
     check(len(events.find(f"Device {BULB} not responding", t_down)) == 1, "notice shown once")
@@ -344,7 +345,7 @@ def run_outage_checks(controller, events):
     t_up = time.monotonic()
     NET.offline.discard(BULB)
     bulb_before = NET.sends.get(BULB, 0)
-    ok = wait_until(lambda: NET.sends.get(BULB, 0) > bulb_before, ts.DEVICE_RETRY_S + 2)
+    ok = wait_until(lambda: NET.sends.get(BULB, 0) > bulb_before, engine.DEVICE_RETRY_S + 2)
     check(ok, f"bulb reconnects by itself ({time.monotonic() - t_up:.1f} s)")
     check(wait_until(lambda: events.find(f"Device {BULB} reconnected", t_up), 1.0), "reconnected notice")
     controller.stop(join=True)
@@ -360,14 +361,14 @@ def run_discovery_unit_checks():
                                          "ip": "192.168.1.50", "device_type": "SMART.TAPOBULB"}}
     dev = discovery.parse_raw("192.168.1.50", raw)
     check(dev is not None and dev.ip == "192.168.1.50" and dev.mac == "AA-BB-CC-12-34-56", "raw answer parsed")
-    check(dev.matches_type(ts.DEVICE_TYPES) == "L930", "model L930-5(EU) -> type L930")
-    check(discovery.FoundDevice("1.1.1.1", "P110(EU)", "AA-BB-CC-DD-EE-FF", "").matches_type(ts.DEVICE_TYPES) is None,
+    check(dev.matches_type(settings.DEVICE_TYPES) == "L930", "model L930-5(EU) -> type L930")
+    check(discovery.FoundDevice("1.1.1.1", "P110(EU)", "AA-BB-CC-DD-EE-FF", "").matches_type(settings.DEVICE_TYPES) is None,
           "unsupported model -> None")
     check(discovery.parse_raw("1.1.1.1", {"result": {"mac": "zz"}}) is None, "answer without valid MAC ignored")
 
 
 def saved_devices():
-    with open(ts.CONFIG_FILE) as f:
+    with open(settings.CONFIG_FILE) as f:
         return json.load(f)["devices"]
 
 
@@ -379,7 +380,7 @@ def run_moved_checks(controller, events):
     controller.device_moved.connect(lambda m, ip: moved.append((m, ip)), DIRECT)
     cfg = [{"ip": old_ip, "type": "L930", "mac": mac,
             "mappings": [{"start": 0, "end": 49, "edge": "bottom"}], "edge": "all"}]
-    with open(ts.CONFIG_FILE, "w") as f:
+    with open(settings.CONFIG_FILE, "w") as f:
         json.dump({"monitor": 0, "devices": cfg, "show_stats": False, "capture": "gdi",
                    "letterbox": {"mode": "off"}}, f)
 
@@ -388,7 +389,7 @@ def run_moved_checks(controller, events):
     NET.offline.add(old_ip)
     NET.macs[mac] = new_ip
     t0 = time.monotonic()
-    controller.start(ts.load_config()[0], 0)
+    controller.start(settings.load_config()[0], 0)
     check(wait_until(lambda: NET.sends.get(new_ip, 0) > 0, 8), "connects at the new IP at start")
     check(saved_devices()[0]["ip"] == new_ip and saved_devices()[0]["mac"] == mac, "new IP saved, MAC kept")
     check((mac, new_ip) in moved, "UI told about the new IP")
@@ -398,7 +399,7 @@ def run_moved_checks(controller, events):
     t1 = time.monotonic()
     NET.offline.add(new_ip)
     NET.macs[mac] = newer_ip
-    ok = wait_until(lambda: NET.sends.get(newer_ip, 0) > 0, 6 * ts.DEVICE_RETRY_S + 4)
+    ok = wait_until(lambda: NET.sends.get(newer_ip, 0) > 0, 6 * engine.DEVICE_RETRY_S + 4)
     check(ok, f"follows it to {newer_ip} while running ({time.monotonic() - t1:.1f} s)")
     check(saved_devices()[0]["ip"] == newer_ip, "second new IP saved")
     check(NET.searches <= 6, f"network searched sparingly ({NET.searches} searches)")
@@ -407,12 +408,12 @@ def run_moved_checks(controller, events):
 
     # A device saved without MAC learns it from the search
     print("MAC learned for a device saved by IP:")
-    with open(ts.CONFIG_FILE, "w") as f:
+    with open(settings.CONFIG_FILE, "w") as f:
         json.dump({"monitor": 0, "devices": [dict(cfg[0], ip=STRIP, mac=None)], "show_stats": False,
                    "capture": "gdi", "letterbox": {"mode": "off"}}, f)
     NET.reset()
     NET.macs[mac] = STRIP
-    controller.start(ts.load_config()[0], 0)
+    controller.start(settings.load_config()[0], 0)
     check(wait_until(lambda: NET.sends.get(STRIP, 0) > 0, 5), "device at its saved IP works")
     check(wait_until(lambda: saved_devices()[0].get("mac") == mac, 3), "its MAC is saved for next time")
     controller.stop(join=True)
@@ -421,16 +422,16 @@ def run_moved_checks(controller, events):
 
 def run_all_lost_checks(controller, events, session_only):
     label = "session errors only (refresh_session ok)" if session_only else "all devices offline"
-    print(f"all devices lost, {label} (ALL_DEVICES_LOST_S={ts.ALL_DEVICES_LOST_S}):")
+    print(f"all devices lost, {label} (ALL_DEVICES_LOST_S={engine.ALL_DEVICES_LOST_S}):")
     NET.reset()
     controller.start(CONFIG, 0)
     wait_until(lambda: NET.sends.get(BULB, 0) > 0 and NET.sends.get(STRIP, 0) > 0, 5)
     t_down = time.monotonic()
     target = NET.session_err if session_only else NET.offline
     target.update({STRIP, BULB})
-    ok = wait_until(lambda: events.find("TapoSync lost control of all devices", t_down), ts.ALL_DEVICES_LOST_S + 3)
+    ok = wait_until(lambda: events.find("TapsyncHP lost control of all devices", t_down), engine.ALL_DEVICES_LOST_S + 3)
     check(ok, f"lost-control error after {time.monotonic() - t_down:.1f} s")
-    hits = events.find("TapoSync lost control of all devices", t_down)
+    hits = events.find("TapsyncHP lost control of all devices", t_down)
     check(bool(hits) and hits[0][2], "lost-control message is an error popup")
     if session_only:
         check(NET.refreshes.get(STRIP, 0) > 0, "refresh_session was called (and did not count as success)")
@@ -439,10 +440,10 @@ def run_all_lost_checks(controller, events, session_only):
 
 def main():
     QCoreApplication(sys.argv)
-    tmp = tempfile.mkdtemp(prefix="taposync-test-")
-    ts.setup_logging()
+    tmp = tempfile.mkdtemp(prefix="tapsynchp-test-")
+    settings.setup_logging()
     recorder = Recorder()
-    ts.log.addHandler(recorder)
+    settings.log.addHandler(recorder)
 
     run_config_checks(tmp)
     run_connect_checks()
@@ -450,20 +451,20 @@ def main():
     recorder.records.clear()  # the corrupt-file check warns on purpose
 
     # Isolated config (GDI capture keeps the producer running on a static screen)
-    ts.CONFIG_FILE = os.path.join(tmp, "tapo_devices.json")
-    with open(ts.CONFIG_FILE, "w") as f:
+    settings.CONFIG_FILE = os.path.join(tmp, "tapo_devices.json")
+    with open(settings.CONFIG_FILE, "w") as f:
         json.dump({"monitor": 0, "devices": CONFIG, "show_stats": False, "capture": "gdi",
                    "letterbox": {"mode": "off"}}, f)
     os.environ["TAPO_USERNAME"] = os.environ.get("TAPO_USERNAME") or "test@example.com"
     os.environ["TAPO_PASSWORD"] = os.environ.get("TAPO_PASSWORD") or "test"
-    ts.ApiClient = FakeClient
-    ts.discover_devices = fake_discover
-    ts.DISCOVERY_MIN_GAP_S = 1.0
+    engine.ApiClient = FakeClient
+    engine.discover_devices = fake_discover
+    engine.DISCOVERY_MIN_GAP_S = 1.0
     if "--full" not in sys.argv:  # --full keeps the real 20 s thresholds
-        ts.DEVICE_LOST_S = 3.0
-        ts.ALL_DEVICES_LOST_S = 5.0
+        engine.DEVICE_LOST_S = 3.0
+        engine.ALL_DEVICES_LOST_S = 5.0
 
-    controller = ts.AmbilightController()
+    controller = engine.AmbilightController()
     events = Events(controller)
 
     run_cycle_checks(controller, events)

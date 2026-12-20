@@ -62,7 +62,9 @@ class Dev:
 
 def run(level, minimum=0.0, boost=0.0, mode="video", change_to=None):
     """Send a static screen of brightness ``level`` (0-255, bottom half) to a fake strip."""
-    import TapoSync as ts
+    import engine
+    import gui
+    import settings
 
     sent = []
 
@@ -84,15 +86,15 @@ def run(level, minimum=0.0, boost=0.0, mode="video", change_to=None):
         def close(self):
             pass
 
-    saved = ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning
-    ts.ApiClient, ts.get_credentials = Client, lambda: ("a@b.c", "fake")
-    ts.capture.create_capture = lambda *_: Cap()
-    ts.load_tuning = lambda: {**ts.DEFAULT_TUNING, "mode": mode, "min_brightness": minimum, "dark_boost": boost}
+    saved = engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning
+    engine.ApiClient, engine.get_credentials = Client, lambda: ("a@b.c", "fake")
+    settings.capture.create_capture = lambda *_: Cap()
+    engine.load_tuning = lambda: {**settings.DEFAULT_TUNING, "mode": mode, "min_brightness": minimum, "dark_boost": boost}
     try:
-        app = ts.QApplication.instance() or ts.QApplication([])  # noqa: F841
-        ctl = ts.AmbilightController()
+        app = gui.QApplication.instance() or gui.QApplication([])  # noqa: F841
+        ctl = engine.AmbilightController()
         # The black half must stay on the strip (auto black bars would crop it away)
-        ctl.set_letterbox({"mode": ts.letterbox.MODE_OFF})
+        ctl.set_letterbox({"mode": settings.letterbox.MODE_OFF})
         ctl.start([{"ip": "10.0.0.1", "type": "L930", "edge": "all",
                     "mappings": [{"start": 0, "end": 39, "edge": "bottom"}]}])
         time.sleep(2.5)
@@ -101,7 +103,7 @@ def run(level, minimum=0.0, boost=0.0, mode="video", change_to=None):
             time.sleep(1.5)
         ctl.stop(join=True)
     finally:
-        ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning = saved
+        engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning = saved
     last = np.array(sent[-1][:40])
     return last[:18].mean(), last[23:].max()     # lit half, black half
 
@@ -124,16 +126,18 @@ def test_sender():
 
 def test_window():
     print("Window:")
-    import TapoSync as ts
+    import engine
+    import gui
+    import settings
 
     path = os.path.join(tempfile.mkdtemp(), "cfg.json")
     with open(path, "w") as f:
         json.dump({"devices": [{"ip": "1.2.3.4", "type": "L930", "mappings": []}],
                    "tuning": {"mode": "video", "min_brightness": 20}}, f)
-    ts.CONFIG_FILE = path
-    app = ts.QApplication.instance() or ts.QApplication([])
-    ctl = ts.AmbilightController()
-    win = ts.MainWindow(ctl, None)
+    settings.CONFIG_FILE = path
+    app = gui.QApplication.instance() or gui.QApplication([])
+    ctl = engine.AmbilightController()
+    win = gui.MainWindow(ctl, None)
     check(win.min_slider.value() == 20 and win.boost_slider.value() == 0 and win.min_value.text() == "20 %",
           "sliders show the saved values")
     win.min_slider.setValue(35)
@@ -146,11 +150,11 @@ def test_window():
     with open(path) as f:
         tuning = json.load(f)["tuning"]
     check(tuning.get("min_brightness") == 35 and tuning.get("dark_boost") == 60, "and they are saved")
-    win._on_mode_activated(ts.MODE_KEYS.index("music"))
+    win._on_mode_activated(gui.MODE_KEYS.index("music"))
     check(not win.min_slider.isEnabled() and not win.boost_slider.isEnabled(), "disabled in the music mode")
-    win._on_mode_activated(ts.MODE_KEYS.index("soft"))
+    win._on_mode_activated(gui.MODE_KEYS.index("soft"))
     check(win.min_slider.isEnabled(), "enabled again in the soft mode")
-    ctl2 = ts.AmbilightController()
+    ctl2 = engine.AmbilightController()
     check(ctl2.min_brightness == 35 and ctl2.dark_boost == 60, "reloaded on the next start")
     win.close()
 

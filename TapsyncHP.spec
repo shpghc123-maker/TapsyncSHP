@@ -1,12 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-TapoSync PyInstaller spec file.
+TapsyncHP PyInstaller spec file.
 
 Build with:
-    pyinstaller --clean --noconfirm TapoSync.spec
+    pyinstaller --clean --noconfirm TapsyncHP.spec
 
 Output:
-    dist/TapoSync/TapoSync.exe  (+ dist/TapoSync/_internal/)
+    dist/TapsyncHP/TapsyncHP.exe  (+ dist/TapsyncHP/_internal/)
 """
 
 import os
@@ -20,7 +20,7 @@ block_cipher = None
 use_upx = shutil.which('upx') is not None
 
 a = Analysis(
-    ['TapoSync.py'],
+    ['TapsyncHP.py'],
     pathex=[SPECPATH],
     binaries=[],
     datas=[
@@ -31,6 +31,10 @@ a = Analysis(
         'audio',
         'capture',
         'color',
+        'engine',
+        'gui',
+        'settings',
+        'zones',
         'discovery',
         'hdr',
         'music',
@@ -77,7 +81,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='TapoSync',
+    name='TapsyncHP',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -94,5 +98,5 @@ coll = COLLECT(
     strip=False,
     upx=use_upx,
     upx_exclude=[],
-    name='TapoSync',
+    name='TapsyncHP',
 )

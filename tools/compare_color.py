@@ -332,9 +332,9 @@ def grab(n, delay, monitor_index, out_dir):
 
 
 def live_stats(lines, monitor_index, capture_mode="auto"):
-    """Same capture+compute path as TapoSync._capture_loop, printing LoopStats lines."""
+    """Same capture+compute path as engine.AmbilightController._capture_loop, printing LoopStats lines."""
     import capture
-    from TapoSync import MAX_CAPTURE_FPS, LoopStats
+    from engine import MAX_CAPTURE_FPS, LoopStats
     stats = LoopStats()
     perf = time.perf_counter
     min_period = 1.0 / MAX_CAPTURE_FPS

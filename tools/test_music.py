@@ -230,7 +230,9 @@ def test_engine():
 
 def test_sender():
     print("Sender in music mode (fake strip, frozen screen):")
-    import TapoSync as ts
+    import engine
+    import gui
+    import settings
 
     sent = []
 
@@ -265,15 +267,15 @@ def test_sender():
         def close(self):
             pass
 
-    real_engine = ts.AudioEngine
-    saved = ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning
-    ts.ApiClient, ts.get_credentials = Client, lambda: ("a@b.c", "fake")
-    ts.capture.create_capture = lambda *_: Cap()
-    ts.load_tuning = lambda: {**ts.DEFAULT_TUNING, "mode": ts.MODE_MUSIC, "music_effect": "pulso"}
-    ts.AudioEngine = lambda wanted: real_engine(wanted, capture_factory=FakeCapture)
+    real_engine = engine.AudioEngine
+    saved = engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning
+    engine.ApiClient, engine.get_credentials = Client, lambda: ("a@b.c", "fake")
+    settings.capture.create_capture = lambda *_: Cap()
+    engine.load_tuning = lambda: {**settings.DEFAULT_TUNING, "mode": engine.MODE_MUSIC, "music_effect": "pulso"}
+    engine.AudioEngine = lambda wanted: real_engine(wanted, capture_factory=FakeCapture)
     try:
-        app = ts.QApplication.instance() or ts.QApplication([])  # noqa: F841
-        ctl = ts.AmbilightController()
+        app = gui.QApplication.instance() or gui.QApplication([])  # noqa: F841
+        ctl = engine.AmbilightController()
         ctl.start([{"ip": "10.0.0.1", "type": "L930", "edge": "all",
                     "mappings": [{"start": 0, "end": 42, "edge": "bottom"}]}])
         time.sleep(5.0)
@@ -281,8 +283,8 @@ def test_sender():
         time.sleep(1.5)
         ctl.stop(join=True)
     finally:
-        ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning = saved
-        ts.AudioEngine = real_engine
+        engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning = saved
+        engine.AudioEngine = real_engine
     rate = len(sent) / 6.5
     v = np.array([s[1][:43] for s in sent])
     pulses = v[: int(len(v) * 5 / 6.5), 20]

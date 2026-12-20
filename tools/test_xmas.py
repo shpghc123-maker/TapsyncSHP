@@ -111,7 +111,9 @@ def test_center_line():
 
 def test_config_and_gui():
     print("Config and window:")
-    import TapoSync as ts
+    import engine
+    import gui
+    import settings
 
     tmp = tempfile.mkdtemp()
     path = os.path.join(tmp, "cfg.json")
@@ -120,20 +122,20 @@ def test_config_and_gui():
     with open(path, "w") as f:
         json.dump({"devices": [{"ip": "1.2.3.4", "type": "L930", "mappings": maps}],
                    "tuning": {"mode": "xmas", "xmas_scene": "nieve", "music_effect": "golpes"}}, f)
-    ts.CONFIG_FILE = path
-    devices, _ = ts.load_config()
+    settings.CONFIG_FILE = path
+    devices, _ = settings.load_config()
     check(devices[0]["mappings"] == maps, "center mappings load from the config")
-    app = ts.QApplication.instance() or ts.QApplication([])
-    ctl = ts.AmbilightController()
-    win = ts.MainWindow(ctl, None)
+    app = gui.QApplication.instance() or gui.QApplication([])
+    ctl = engine.AmbilightController()
+    win = gui.MainWindow(ctl, None)
     items = [win.effect_box.itemText(i) for i in range(win.effect_box.count())]
     check(ctl.mode == "xmas" and len(items) == len(xmas.SCENES) and win.effect_box.currentIndex() == xmas.SCENE_KEYS.index("nieve")
           and not win.palette_box.isEnabled() and not win.smoothing_box.isEnabled(),
           "Christmas mode lists the scenes in Efecto, palette and smoothing disabled")
     win._on_effect_activated(xmas.SCENE_KEYS.index("chimenea"))
-    win.mode_box.setCurrentIndex(ts.MODE_KEYS.index("music"))
-    win._on_mode_activated(ts.MODE_KEYS.index("music"))
-    check(win.effect_box.count() == len(ts.EFFECTS) and ts.EFFECT_KEYS[win.effect_box.currentIndex()] == "golpes",
+    win.mode_box.setCurrentIndex(gui.MODE_KEYS.index("music"))
+    win._on_mode_activated(gui.MODE_KEYS.index("music"))
+    check(win.effect_box.count() == len(gui.EFFECTS) and gui.EFFECT_KEYS[win.effect_box.currentIndex()] == "golpes",
           "back in music mode the music effects return, with the saved one selected")
     with open(path) as f:
         tuning = json.load(f)["tuning"]
@@ -144,7 +146,9 @@ def test_config_and_gui():
 
 def test_sender():
     print("Sender in Christmas mode (fake strip, frozen screen):")
-    import TapoSync as ts
+    import engine
+    import gui
+    import settings
 
     sent = []
 
@@ -178,14 +182,14 @@ def test_sender():
         def close(self):
             pass
 
-    saved = ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning
-    ts.ApiClient, ts.get_credentials = Client, lambda: ("a@b.c", "fake")
-    ts.capture.create_capture = lambda *_: Cap()
-    ts.load_tuning = lambda: {**ts.DEFAULT_TUNING, "mode": ts.MODE_XMAS, "xmas_scene": "hadas"}
+    saved = engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning
+    engine.ApiClient, engine.get_credentials = Client, lambda: ("a@b.c", "fake")
+    settings.capture.create_capture = lambda *_: Cap()
+    engine.load_tuning = lambda: {**settings.DEFAULT_TUNING, "mode": engine.MODE_XMAS, "xmas_scene": "hadas"}
     try:
-        app = ts.QApplication.instance() or ts.QApplication([])  # noqa: F841
-        ctl = ts.AmbilightController()
-        ctl.set_mode(ts.MODE_XMAS)
+        app = gui.QApplication.instance() or gui.QApplication([])  # noqa: F841
+        ctl = engine.AmbilightController()
+        ctl.set_mode(engine.MODE_XMAS)
         ctl.set_xmas_scene("hadas")
         ctl.start([{"ip": "10.0.0.1", "type": "L930", "edge": "all",
                     "mappings": [{"start": 0, "end": 42, "edge": "bottom"}]}])
@@ -194,7 +198,7 @@ def test_sender():
         time.sleep(1.5)
         ctl.stop(join=True)
     finally:
-        ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning = saved
+        engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning = saved
     v = np.array([[st[2] for st in s] for s in sent])
     check(len(sent) / 5.5 > 3.0, f"keeps sending with a frozen screen ({len(sent) / 5.5:.1f} per second)")
     check(np.abs(np.diff(v[: int(len(v) * 4 / 5.5), :43], axis=0)).max() > 5, "the fairy lights twinkle")

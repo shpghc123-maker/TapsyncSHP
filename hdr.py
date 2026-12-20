@@ -25,7 +25,7 @@ from ctypes import wintypes
 
 import numpy as np
 
-log = logging.getLogger("taposync.capture")
+log = logging.getLogger("tapsynchp.capture")
 
 DXGI_FORMAT_R16G16B16A16_FLOAT = 10
 DXGI_FORMAT_B8G8R8A8_UNORM = 87

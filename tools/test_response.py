@@ -108,7 +108,9 @@ class Dev:
 
 def run(source, seconds, **tuning):
     """Run the app on a fake strip; ``source.grab()`` gives the pictures."""
-    import TapoSync as ts
+    import engine
+    import gui
+    import settings
 
     sent = []
 
@@ -128,19 +130,19 @@ def run(source, seconds, **tuning):
         def close(self):
             pass
 
-    saved = ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning
-    ts.ApiClient, ts.get_credentials = Client, lambda: ("a@b.c", "fake")
-    ts.capture.create_capture = lambda *_: Cap()
-    ts.load_tuning = lambda: {**ts.DEFAULT_TUNING, **tuning}
+    saved = engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning
+    engine.ApiClient, engine.get_credentials = Client, lambda: ("a@b.c", "fake")
+    settings.capture.create_capture = lambda *_: Cap()
+    engine.load_tuning = lambda: {**settings.DEFAULT_TUNING, **tuning}
     try:
-        app = ts.QApplication.instance() or ts.QApplication([])  # noqa: F841
-        ctl = ts.AmbilightController()
-        ctl.set_letterbox({"mode": ts.letterbox.MODE_OFF})
+        app = gui.QApplication.instance() or gui.QApplication([])  # noqa: F841
+        ctl = engine.AmbilightController()
+        ctl.set_letterbox({"mode": settings.letterbox.MODE_OFF})
         ctl.start([{"ip": "10.0.0.1", "type": "L930", "edge": "all", "mappings": MAPPING}])
         time.sleep(seconds)
         ctl.stop(join=True)
     finally:
-        ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning = saved
+        engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning = saved
     return sent
 
 
@@ -174,7 +176,7 @@ def analyse(video, sent):
 
 def test_decision():
     print("Send policy:")
-    import TapoSync as ts
+    import engine
 
     rng = np.random.default_rng(1)
     same = True
@@ -187,10 +189,10 @@ def test_decision():
         if rng.random() < 0.7:
             off_b = off_a
         eps = (rng.choice([1.0, 4.0]), rng.choice([1.0, 3.0]))
-        same = same and ts.send_decision(None, (a, off_a), (b, off_b), eps)[0] == \
-            ts.payload_changed((a, off_a), (b, off_b), *eps)
+        same = same and engine.send_decision(None, (a, off_a), (b, off_b), eps)[0] == \
+            engine.payload_changed((a, off_a), (b, off_b), *eps)
     check(same, "Suave: exactly the filter used until 5.6 (400 random payloads)")
-    prof = ts.RESPONSE_PROFILES["balanced"]
+    prof = engine.RESPONSE_PROFILES["balanced"]
     base = np.tile([[200.0, 80.0, 50.0]], (50, 1)).astype(np.float32)
     off = np.zeros(50, bool)
 
@@ -201,14 +203,14 @@ def test_decision():
         return b, off
 
     eps = (4.0, 3.0)
-    check(ts.send_decision(prof, (base, off), step(dv=3), eps) == (False, False), "a 3-point step waits")
-    check(ts.send_decision(prof, (base, off), step(dv=3), eps, since_last_s=2.5)[0], "... until max_s")
-    check(ts.send_decision(prof, (base, off), step(dv=7), eps) == (True, False), "7 points: gradual send")
-    check(ts.send_decision(prof, (base, off), step(dv=20), eps) == (True, True), "20 points in one zone: urgent")
-    check(ts.send_decision(prof, (base, off), step(dh=40), eps) == (True, True), "40 deg on a saturated zone: urgent")
-    check(ts.send_decision(prof, (base, off), step(dv=2), eps, urgent=True) == (False, True),
+    check(engine.send_decision(prof, (base, off), step(dv=3), eps) == (False, False), "a 3-point step waits")
+    check(engine.send_decision(prof, (base, off), step(dv=3), eps, since_last_s=2.5)[0], "... until max_s")
+    check(engine.send_decision(prof, (base, off), step(dv=7), eps) == (True, False), "7 points: gradual send")
+    check(engine.send_decision(prof, (base, off), step(dv=20), eps) == (True, True), "20 points in one zone: urgent")
+    check(engine.send_decision(prof, (base, off), step(dh=40), eps) == (True, True), "40 deg on a saturated zone: urgent")
+    check(engine.send_decision(prof, (base, off), step(dv=2), eps, urgent=True) == (False, True),
           "a cut with nothing new to show sends nothing")
-    st = ts.LoopStats(interval=0.0)
+    st = engine.LoopStats(interval=0.0)
     st.add_send("1.2.3.4", 395.0)
     st.add_urgent_wait(12.0)
     time.sleep(0.01)
@@ -267,17 +269,19 @@ def test_fades():
 
 def test_window():
     print("Window:")
-    import TapoSync as ts
+    import engine
+    import gui
+    import settings
 
     path = os.path.join(tempfile.mkdtemp(), "cfg.json")
     with open(path, "w") as f:
         json.dump({"devices": [{"ip": "1.2.3.4", "type": "L930", "mappings": MAPPING}],
                    "tuning": {"mode": "video", "response": "nonsense"}}, f)
-    ts.CONFIG_FILE = path
-    check(ts.load_tuning()["response"] == "balanced", "default and invalid values: Equilibrada")
-    app = ts.QApplication.instance() or ts.QApplication([])
-    ctl = ts.AmbilightController()
-    win = ts.MainWindow(ctl, None)
+    settings.CONFIG_FILE = path
+    check(engine.load_tuning()["response"] == "balanced", "default and invalid values: Equilibrada")
+    app = gui.QApplication.instance() or gui.QApplication([])
+    ctl = engine.AmbilightController()
+    win = gui.MainWindow(ctl, None)
     check(win.response_box.currentText() == "Equilibrada"
           and [win.response_box.itemText(i) for i in range(3)] == ["Rápida", "Equilibrada", "Suave"],
           "the selector shows Rápida / Equilibrada / Suave")
@@ -286,9 +290,9 @@ def test_window():
     with open(path) as f:
         saved = json.load(f)["tuning"]
     check(ctl.response == "fast" and saved.get("response") == "fast", "choosing one acts at once and is saved")
-    win._on_mode_activated(ts.MODE_KEYS.index("music"))
+    win._on_mode_activated(gui.MODE_KEYS.index("music"))
     check(not win.response_box.isEnabled(), "disabled in the music mode")
-    win._on_mode_activated(ts.MODE_KEYS.index("soft"))
+    win._on_mode_activated(gui.MODE_KEYS.index("soft"))
     check(win.response_box.isEnabled(), "enabled in the soft mode")
     win.close()
 

@@ -1,4 +1,4 @@
-"""Vectorized per-frame color computation for TapoSync.
+"""Vectorized per-frame color computation for TapsyncHP.
 
 Pure functions (no Qt / tapo / mss), so they can be unit-tested and benchmarked
 in isolation. The capture thread builds one ``SamplingPlan`` per frame size and

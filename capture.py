@@ -1,5 +1,5 @@
 """
-Interchangeable screen capture backends for TapoSync.
+Interchangeable screen capture backends for TapsyncHP.
 
 - ``DxgiCapture``: DXGI Desktop Duplication (GPU copy; works with exclusive
   fullscreen games, only delivers a frame when the desktop changed).
@@ -35,7 +35,7 @@ import hdr
 
 _MSS = getattr(mss, "MSS", mss.mss)  # mss >= 10 deprecates mss.mss
 
-log = logging.getLogger("taposync.capture")
+log = logging.getLogger("tapsynchp.capture")
 
 CAPTURE_AUTO = "auto"
 CAPTURE_DXGI = "dxgi"
@@ -73,7 +73,7 @@ class DxgiNoFrame(CaptureError):
 
 
 def _mss_monitor(monitors, monitor_index):
-    """TapoSync monitor index (order of mss.monitors[1:]) -> mss monitor dict, primary as fallback."""
+    """TapsyncHP monitor index (order of mss.monitors[1:]) -> mss monitor dict, primary as fallback."""
     phys_index = monitor_index + 1
     if 1 <= phys_index < len(monitors):
         return monitors[phys_index]

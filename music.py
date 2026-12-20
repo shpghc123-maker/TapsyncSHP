@@ -1,5 +1,5 @@
 """
-Music-reactive effects ("graphic equalizer" mode) for TapoSync.
+Music-reactive effects ("graphic equalizer" mode) for TapsyncHP.
 
 The effects follow the most used audio-reactive LED designs:
 - ``ecualizador``  graphic equalizer: one bar per frequency band (WLED "GEQ"),

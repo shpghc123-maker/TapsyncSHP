@@ -1,5 +1,5 @@
 """
-System audio capture and music analysis for TapoSync's music mode.
+System audio capture and music analysis for TapsyncHP's music mode.
 
 - ``LoopbackCapture``: whatever Windows is playing on the default output device,
   through WASAPI loopback (COM via ``comtypes``; no extra packages, no microphone).
@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-log = logging.getLogger("taposync.audio")
+log = logging.getLogger("tapsynchp.audio")
 
 N_BANDS = 16
 FFT_SIZE = 2048
@@ -404,7 +404,7 @@ class AudioEngine:
 
     def start(self):
         if self._thread is None:
-            self._thread = threading.Thread(target=self._loop, name="TapoSync-audio", daemon=True)
+            self._thread = threading.Thread(target=self._loop, name="TapsyncHP-audio", daemon=True)
             self._thread.start()
 
     def stop(self, join=1.0):

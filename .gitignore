@@ -31,6 +31,7 @@ MANIFEST
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+!TapsyncHP.spec
 !TapoSync.spec
 
 # Installer logs
@@ -185,5 +186,6 @@ docs.md
 .cursorindexingignore
 # compare_color.py --grab screenshots
 tools/captures/
-# rotated TapoSync logs (taposync.log is covered by *.log)
+# rotated logs (*.log covers the current one)
 taposync.log.*
+tapsynchp.log.*

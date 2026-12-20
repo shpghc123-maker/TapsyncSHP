@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from tapo import ApiClient
 
-log = logging.getLogger("TapoSync")
+log = logging.getLogger("TapsyncHP")
 
 BROADCAST = "255.255.255.255"
 DEFAULT_TIMEOUT_S = 3

@@ -15,7 +15,9 @@ sys.path.insert(0, ROOT)
 import numpy as np  # noqa: E402
 
 import color  # noqa: E402
-import TapoSync as ts  # noqa: E402
+import engine  # noqa: E402
+import gui  # noqa: E402
+import settings  # noqa: E402
 
 H, W, HZ = 360, 640, 10
 PLAN = color.DevicePlan(0, 50, (("bottom", list(range(50)), False),), "all")
@@ -239,14 +241,14 @@ def run_sender(tuning, switch_to=None, seconds=6.0):
         async def l930(self, _ip):
             return dev
 
-    saved = ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning
-    ts.ApiClient, ts.get_credentials = Client, lambda: ("a@b.c", "fake")
-    ts.capture.create_capture = lambda *_: FakeCapture()
-    ts.load_tuning = lambda: {**ts.DEFAULT_TUNING, **tuning}
+    saved = engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning
+    engine.ApiClient, engine.get_credentials = Client, lambda: ("a@b.c", "fake")
+    settings.capture.create_capture = lambda *_: FakeCapture()
+    engine.load_tuning = lambda: {**settings.DEFAULT_TUNING, **tuning}
     try:
-        ctl = ts.AmbilightController()
+        ctl = engine.AmbilightController()
         ctl.set_smoothing(tuning["smoothing"])
-        ctl.set_mode(tuning.get("mode", ts.MODE_VIDEO))
+        ctl.set_mode(tuning.get("mode", engine.MODE_VIDEO))
         ctl.start([{"ip": "10.0.0.1", "type": "L930", "edge": "all",
                     "mappings": [{"start": 0, "end": 49, "edge": "bottom"}]}])
         time.sleep(1.5)
@@ -255,7 +257,7 @@ def run_sender(tuning, switch_to=None, seconds=6.0):
         time.sleep(seconds - 1.5)
         ctl.stop(join=True)
     finally:
-        ts.ApiClient, ts.capture.create_capture, ts.get_credentials, ts.load_tuning = saved
+        engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning = saved
     return dev.sent
 
 
@@ -274,7 +276,7 @@ def test_sender():
     print("       v:", v, "transition:", tr)
     cut = next(i for i, val in enumerate(v) if val <= 8)
     check(tr[0] == 0 and tr[cut] == 0, "first frame and scene cut use transition 0")
-    check(cut > 2 and all(t == ts.DEFAULT_TUNING["transition_ms"] for t in tr[1:cut]), "gradual changes use transition_ms")
+    check(cut > 2 and all(t == settings.DEFAULT_TUNING["transition_ms"] for t in tr[1:cut]), "gradual changes use transition_ms")
     check(v[cut] == v[-1], "the cut lands in a single send")
 
     print("Sender, smoothing off:")
@@ -283,12 +285,12 @@ def test_sender():
 
     print("Sender, soft mode:")
     # "Respuesta: Suave" sends every step (the other options send fades in coarser steps)
-    sent = run_sender({"smoothing": "off", "hw_transition": False, "mode": ts.MODE_SOFT,
+    sent = run_sender({"smoothing": "off", "hw_transition": False, "mode": engine.MODE_SOFT,
                        "response": "smooth"}, seconds=8.0)
     check_common(sent)
     v = [x[2][2] for x in sent]
     check(max(abs(np.diff(v))) <= 4 and v[-1] <= 8, f"even the cut is gradual: {v}")
-    sent = run_sender({"smoothing": "low", "hw_transition": False}, switch_to=ts.MODE_SOFT)
+    sent = run_sender({"smoothing": "low", "hw_transition": False}, switch_to=engine.MODE_SOFT)
     check(len(sent) > 5, "switching mode while running keeps sending")
 
     print("Sender, plain segment colors (hw_transition off):")
@@ -306,7 +308,7 @@ def test_sender():
 
 
 if __name__ == "__main__":
-    app = ts.QApplication.instance() or ts.QApplication([])
+    app = gui.QApplication.instance() or gui.QApplication([])
     test_color()
     test_smoothing()
     test_motion()
