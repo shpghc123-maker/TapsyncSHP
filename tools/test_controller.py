@@ -8,8 +8,9 @@ Covers: Start/Stop cycles leave no extra threads, stop(join=True) stays
 bounded, one device going down is reported and reconnected while the others
 keep going, all devices lost (a session refresh is not a successful send),
 devices are switched off on Stop even if some hang or fail, old
-tapo_devices.json formats still load, and every device type connects with
-tapo >= 0.9 (no ApiClient.generic()). Timeouts are shortened for speed.
+tapo_devices.json formats still load, every device type connects with
+tapo >= 0.9 (no ApiClient.generic()), and a device whose IP changed is found
+again by its MAC (at start and while running). Timeouts are shortened for speed.
 """
 
 import asyncio
@@ -27,6 +28,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QCoreApplication, Qt  # noqa: E402
 
+import discovery  # noqa: E402
 import TapoSync as ts  # noqa: E402
 
 _failures = []
@@ -54,6 +56,8 @@ class Network:
         self.sends = {}          # ip -> successful sends
         self.refreshes = {}      # ip -> refresh_session calls
         self.state = {}          # ip -> "on" / "off"
+        self.macs = {}           # mac -> ip answered by the (fake) network search
+        self.searches = 0
 
     def bump(self, table, ip):
         with self.lock:
@@ -137,6 +141,14 @@ class FakeClient:
         if name in ("l920", "l930", "l530", "l535", "l630", "generic"):
             return self._connect
         raise AttributeError(name)
+
+
+async def fake_discover(timeout_s=1):
+    await asyncio.sleep(0.05)
+    with NET.lock:
+        NET.searches += 1
+        macs = dict(NET.macs)
+    return [discovery.FoundDevice(ip, "L930-5(EU)", mac, "SMART.TAPOBULB") for mac, ip in macs.items()]
 
 
 # -----------------------------
@@ -339,6 +351,74 @@ def run_outage_checks(controller, events):
     wait_idle(controller)
 
 
+def run_discovery_unit_checks():
+    print("discovery parsing:")
+    check(discovery.normalize_mac("aa:bb:cc:12:34:56") == "AA-BB-CC-12-34-56", "MAC with colons normalized")
+    check(discovery.normalize_mac("AABBCC123456") == "AA-BB-CC-12-34-56", "bare MAC normalized")
+    check(discovery.normalize_mac("nope") == "" and discovery.normalize_mac(None) == "", "invalid MAC -> ''")
+    raw = {"error_code": 0, "result": {"device_model": "L930-5(EU)", "mac": "AA-BB-CC-12-34-56",
+                                         "ip": "192.168.1.50", "device_type": "SMART.TAPOBULB"}}
+    dev = discovery.parse_raw("192.168.1.50", raw)
+    check(dev is not None and dev.ip == "192.168.1.50" and dev.mac == "AA-BB-CC-12-34-56", "raw answer parsed")
+    check(dev.matches_type(ts.DEVICE_TYPES) == "L930", "model L930-5(EU) -> type L930")
+    check(discovery.FoundDevice("1.1.1.1", "P110(EU)", "AA-BB-CC-DD-EE-FF", "").matches_type(ts.DEVICE_TYPES) is None,
+          "unsupported model -> None")
+    check(discovery.parse_raw("1.1.1.1", {"result": {"mac": "zz"}}) is None, "answer without valid MAC ignored")
+
+
+def saved_devices():
+    with open(ts.CONFIG_FILE) as f:
+        return json.load(f)["devices"]
+
+
+def run_moved_checks(controller, events):
+    print("device with a new IP (followed by MAC):")
+    mac = "AA-BB-CC-12-34-56"
+    old_ip, new_ip, newer_ip = "10.0.0.31", "10.0.0.32", "10.0.0.33"
+    moved = []
+    controller.device_moved.connect(lambda m, ip: moved.append((m, ip)), DIRECT)
+    cfg = [{"ip": old_ip, "type": "L930", "mac": mac,
+            "mappings": [{"start": 0, "end": 49, "edge": "bottom"}], "edge": "all"}]
+    with open(ts.CONFIG_FILE, "w") as f:
+        json.dump({"monitor": 0, "devices": cfg, "show_stats": False, "capture": "gdi",
+                   "letterbox": {"mode": "off"}}, f)
+
+    # At start: the saved IP is dead, the search finds it elsewhere
+    NET.reset()
+    NET.offline.add(old_ip)
+    NET.macs[mac] = new_ip
+    t0 = time.monotonic()
+    controller.start(ts.load_config()[0], 0)
+    check(wait_until(lambda: NET.sends.get(new_ip, 0) > 0, 8), "connects at the new IP at start")
+    check(saved_devices()[0]["ip"] == new_ip and saved_devices()[0]["mac"] == mac, "new IP saved, MAC kept")
+    check((mac, new_ip) in moved, "UI told about the new IP")
+    check(bool(events.find(f"new IP {new_ip}", t0)), "status message names the new IP")
+
+    # While running: it moves again
+    t1 = time.monotonic()
+    NET.offline.add(new_ip)
+    NET.macs[mac] = newer_ip
+    ok = wait_until(lambda: NET.sends.get(newer_ip, 0) > 0, 6 * ts.DEVICE_RETRY_S + 4)
+    check(ok, f"follows it to {newer_ip} while running ({time.monotonic() - t1:.1f} s)")
+    check(saved_devices()[0]["ip"] == newer_ip, "second new IP saved")
+    check(NET.searches <= 6, f"network searched sparingly ({NET.searches} searches)")
+    controller.stop(join=True)
+    wait_idle(controller)
+
+    # A device saved without MAC learns it from the search
+    print("MAC learned for a device saved by IP:")
+    with open(ts.CONFIG_FILE, "w") as f:
+        json.dump({"monitor": 0, "devices": [dict(cfg[0], ip=STRIP, mac=None)], "show_stats": False,
+                   "capture": "gdi", "letterbox": {"mode": "off"}}, f)
+    NET.reset()
+    NET.macs[mac] = STRIP
+    controller.start(ts.load_config()[0], 0)
+    check(wait_until(lambda: NET.sends.get(STRIP, 0) > 0, 5), "device at its saved IP works")
+    check(wait_until(lambda: saved_devices()[0].get("mac") == mac, 3), "its MAC is saved for next time")
+    controller.stop(join=True)
+    wait_idle(controller)
+
+
 def run_all_lost_checks(controller, events, session_only):
     label = "session errors only (refresh_session ok)" if session_only else "all devices offline"
     print(f"all devices lost, {label} (ALL_DEVICES_LOST_S={ts.ALL_DEVICES_LOST_S}):")
@@ -366,6 +446,7 @@ def main():
 
     run_config_checks(tmp)
     run_connect_checks()
+    run_discovery_unit_checks()
     recorder.records.clear()  # the corrupt-file check warns on purpose
 
     # Isolated config (GDI capture keeps the producer running on a static screen)
@@ -376,6 +457,8 @@ def main():
     os.environ["TAPO_USERNAME"] = os.environ.get("TAPO_USERNAME") or "test@example.com"
     os.environ["TAPO_PASSWORD"] = os.environ.get("TAPO_PASSWORD") or "test"
     ts.ApiClient = FakeClient
+    ts.discover_devices = fake_discover
+    ts.DISCOVERY_MIN_GAP_S = 1.0
     if "--full" not in sys.argv:  # --full keeps the real 20 s thresholds
         ts.DEVICE_LOST_S = 3.0
         ts.ALL_DEVICES_LOST_S = 5.0
@@ -391,6 +474,7 @@ def main():
     run_outage_checks(controller, events)
     run_all_lost_checks(controller, events, session_only=False)
     run_all_lost_checks(controller, events, session_only=True)
+    run_moved_checks(controller, events)
 
     if _failures:
         print(f"\n{len(_failures)} check(s) FAILED")

@@ -65,6 +65,7 @@ from tapo.requests import (
 )
 
 import capture
+import discovery
 import letterbox
 from audio import AudioEngine
 from color import (
@@ -308,8 +309,46 @@ def _clean_devices(raw):
         edge = d.get("edge", "all")
         if edge not in ("all", "bottom", "top", "left", "right"):
             edge = "all"
-        cleaned.append({"ip": ip, "type": typ, "mappings": mappings, "edge": edge})
+        entry = {"ip": ip, "type": typ, "mappings": mappings, "edge": edge}
+        mac = discovery.normalize_mac(d.get("mac"))
+        if mac:
+            entry["mac"] = mac  # follows the device when its IP changes
+        cleaned.append(entry)
     return cleaned
+
+
+def update_device_address(mac, ip):
+    """Persist a device's new IP (found by its MAC); returns True if the config changed."""
+    mac = discovery.normalize_mac(mac)
+    data = _read_config()
+    devices = data.get("devices")
+    if not mac or not isinstance(devices, list):
+        return False
+    changed = False
+    for d in devices:
+        if isinstance(d, dict) and discovery.normalize_mac(d.get("mac")) == mac and d.get("ip") != ip:
+            d["ip"] = ip
+            changed = True
+    if changed:
+        _write_config(data)
+    return changed
+
+
+def remember_device_mac(ip, mac):
+    """Store the MAC of the configured device at `ip` (learned by discovery); True if it changed."""
+    mac = discovery.normalize_mac(mac)
+    data = _read_config()
+    devices = data.get("devices")
+    if not mac or not isinstance(devices, list):
+        return False
+    changed = False
+    for d in devices:
+        if isinstance(d, dict) and d.get("ip") == ip and discovery.normalize_mac(d.get("mac")) != mac:
+            d["mac"] = mac
+            changed = True
+    if changed:
+        _write_config(data)
+    return changed
 
 
 def load_config():
@@ -755,6 +794,8 @@ DXGI_RETRY_MAX_SECONDS = 60.0  # ... up to this interval
 ALL_DEVICES_LOST_S = 20.0    # every device without a successful send this long -> stop and warn
 DEVICE_LOST_S = 20.0         # one device without a successful send this long -> non-blocking notice
 DEVICE_RETRY_S = 2.0         # retry interval for a device that keeps failing
+DISCOVERY_TIMEOUT_S = 3      # LAN broadcast to find devices whose IP changed (by MAC)
+DISCOVERY_MIN_GAP_S = 20.0   # a failing device searches the network at most this often
 DEVICE_CONNECT_TIMEOUT_S = 10.0  # cap for one reconnect attempt (tapo's own default is 30 s)
 DEVICE_OFF_TIMEOUT_S = 3.0   # cap for turning one device off on Stop
 STOP_JOIN_TIMEOUT_S = 2.0    # max time stop(join=True) blocks the GUI thread
@@ -782,6 +823,11 @@ async def connect_device(client, typ, ip):
     dev = await getattr(client, factory)(ip)
     await dev.on()
     return dev
+
+
+async def discover_devices(timeout_s=DISCOVERY_TIMEOUT_S):
+    """Tapo devices on the LAN (module-level so tests can replace it)."""
+    return await discovery.discover(timeout_s)
 
 
 def error_text(err):
@@ -1950,11 +1996,15 @@ class LetterboxDialog(QDialog):
 # -----------------------------
 
 class DeviceRow(QWidget):
-    def __init__(self, ip="", model="Generic", mappings=None, edge="all", parent=None):
+    _search_done = pyqtSignal(list)  # discovery thread -> GUI thread
+
+    def __init__(self, ip="", model="Generic", mappings=None, edge="all", parent=None, mac=""):
         super().__init__(parent)
 
         self._mappings = mappings or []
         self._edge = edge
+        self.mac = discovery.normalize_mac(mac)
+        self._search_done.connect(self._show_found)
 
         ip = str(ip)
         layout = QHBoxLayout()
@@ -1963,6 +2013,13 @@ class DeviceRow(QWidget):
         self.ip_box = QLineEdit()
         self.ip_box.setPlaceholderText("Device IP")
         self.ip_box.setText(ip)
+        self.ip_box.textEdited.connect(self._ip_typed)
+        self._update_ip_tooltip()
+
+        self.find_btn = QPushButton("Find")
+        self.find_btn.setToolTip("Search the network for Tapo lights and pick one "
+                                 "(it is then followed by its MAC address if its IP changes)")
+        self.find_btn.clicked.connect(self._search)
 
         self.type_box = QComboBox()
         self.type_box.addItems(DEVICE_TYPES)
@@ -1985,6 +2042,7 @@ class DeviceRow(QWidget):
         self.delete_btn.setFixedWidth(32)
 
         layout.addWidget(self.ip_box)
+        layout.addWidget(self.find_btn)
         layout.addWidget(self.type_box)
         layout.addWidget(self.map_btn)
         layout.addWidget(self.edge_box)
@@ -1993,6 +2051,56 @@ class DeviceRow(QWidget):
 
         self.type_box.currentTextChanged.connect(self._update_controls)
         self._update_controls()
+
+    def _update_ip_tooltip(self):
+        self.ip_box.setToolTip(f"MAC {self.mac}: the IP is updated by itself if the router changes it"
+                               if self.mac else "Device IP (use Find to look it up)")
+
+    def _ip_typed(self, _text):
+        # A hand-typed IP may be another device: forget the MAC until the next search
+        if self.mac:
+            self.mac = ""
+            self._update_ip_tooltip()
+
+    def set_found_address(self, ip):
+        self.ip_box.setText(ip)
+
+    def _search(self):
+        self.find_btn.setEnabled(False)
+        self.find_btn.setText("Searching…")
+
+        def worker():
+            try:
+                found = discovery.discover_sync()
+            except Exception as e:
+                log.warning("Find: %s", e)
+                found = []
+            self._search_done.emit(found)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_found(self, found):
+        self.find_btn.setEnabled(True)
+        self.find_btn.setText("Find")
+        if not found:
+            QMessageBox.information(self, "Find", "No Tapo lights answered on this network.\n\n"
+                                    "Check that they are on and on the same Wi-Fi as this PC.")
+            return
+        menu = QMenu(self)
+        for dev in found:
+            typ = dev.matches_type(DEVICE_TYPES)
+            action = menu.addAction(dev.label() + ("" if typ else "  (not supported)"))
+            action.setEnabled(typ is not None)
+            action.triggered.connect(lambda _, d=dev, t=typ: self._pick(d, t))
+        menu.exec(self.find_btn.mapToGlobal(self.find_btn.rect().bottomLeft()))
+
+    def _pick(self, dev, typ):
+        self.ip_box.setText(dev.ip)
+        if self.mac != dev.mac:
+            self.mac = dev.mac
+        self._update_ip_tooltip()
+        if typ and typ != self.type_box.currentText():
+            self.type_box.setCurrentText(typ)
 
     def _update_controls(self):
         is_strip = self.type_box.currentText() in ZONE_DEVICE_TYPES
@@ -2022,6 +2130,8 @@ class DeviceRow(QWidget):
             data["mappings"] = self._mappings
         edge = ["all", "bottom", "top", "left", "right"][self.edge_box.currentIndex()]
         data["edge"] = edge
+        if self.mac:
+            data["mac"] = self.mac
         return data
 
 
@@ -2036,6 +2146,7 @@ class AmbilightController(QObject):
     stats_message = pyqtSignal(str)  # one-line loop timing summary, ~1/s
     crop_message = pyqtSignal(str)   # black-bar crop in effect (capture thread -> UI)
     capture_message = pyqtSignal(str)  # capture backend in use, "" when stopped (capture thread -> UI)
+    device_moved = pyqtSignal(str, str)  # (mac, new ip): a device was found at a new address
 
     def __init__(self):
         super().__init__()
@@ -2186,6 +2297,40 @@ class AmbilightController(QObject):
         devices = []
         failed_ips = []
 
+        # Network search, shared by every device and done at most once per DISCOVERY_MIN_GAP_S
+        disc_lock = asyncio.Lock()
+        disc_cache = {"at": None, "found": {}}
+
+        async def search_network(max_age=DISCOVERY_MIN_GAP_S):
+            async with disc_lock:
+                at = disc_cache["at"]
+                if at is None or time.monotonic() - at > max_age:
+                    found = await discover_devices(DISCOVERY_TIMEOUT_S)
+                    disc_cache.update(at=time.monotonic(), found={f.mac: f for f in found})
+                    log.info("Network search: %d Tapo device(s) found", len(found))
+                return disc_cache["found"]
+
+        def moved(mac, old_ip, new_ip):
+            log.info("Device %s moved: %s -> %s", mac, old_ip, new_ip)
+            try:
+                update_device_address(mac, new_ip)
+            except OSError as e:
+                log.warning("Could not save the new IP of %s: %s", mac, e)
+            self.device_moved.emit(mac, new_ip)
+            self.status_message.emit(f"Device found at its new IP {new_ip} (was {old_ip}).", False)
+
+        # Devices saved without a MAC learn it once, so they can be followed later
+        if any(d.get("ip") and not d.get("mac") for d in config):
+            by_ip = {f.ip: f for f in (await search_network()).values()}
+            for d in config:
+                f = by_ip.get(d.get("ip"))
+                if f and not d.get("mac"):
+                    d["mac"] = f.mac
+                    try:
+                        remember_device_mac(f.ip, f.mac)
+                    except OSError as e:
+                        log.warning("Could not save the MAC of %s: %s", f.ip, e)
+
         # Connect each configured device
         for d in config:
             if stop_event.is_set():
@@ -2193,15 +2338,27 @@ class AmbilightController(QObject):
             ip = d.get("ip", "")
             typ = d.get("type", "Generic")
             mappings = d.get("mappings", [])
-            if not ip:
+            mac = d.get("mac", "")
+            if not ip and not mac:
                 continue
 
             try:
-                dev = await asyncio.wait_for(connect_device(client, typ, ip), DEVICE_CONNECT_TIMEOUT_S)
+                try:
+                    if not ip:
+                        raise ConnectionError("no IP saved")
+                    dev = await asyncio.wait_for(connect_device(client, typ, ip), DEVICE_CONNECT_TIMEOUT_S)
+                except Exception as first_error:
+                    # The router may have given it a new IP: look it up by MAC
+                    found = (await search_network()).get(mac) if mac else None
+                    if not found or found.ip == ip:
+                        raise
+                    dev = await asyncio.wait_for(connect_device(client, typ, found.ip), DEVICE_CONNECT_TIMEOUT_S)
+                    moved(mac, ip, found.ip)
+                    ip = d["ip"] = found.ip
                 total_segments = STRIP_SEGMENTS.get(typ, 0)
                 bulb_edge = d.get("edge", "all")
                 devices.append({
-                    "dev": dev, "type": typ, "ip": ip,
+                    "dev": dev, "type": typ, "ip": ip, "mac": mac,
                     "mappings": mappings, "total_segments": total_segments,
                     "edge": bulb_edge,
                 })
@@ -2430,6 +2587,13 @@ class AmbilightController(QObject):
                         entry["failures"] += 1
                         retry_at = perf() + DEVICE_RETRY_S
                         log.debug("Reconnect %s failed: %s", ip, error_text(e))
+                        if entry.get("mac") and entry["failures"] >= 3:
+                            # Still unreachable: maybe the router gave it a new IP
+                            found = (await search_network()).get(entry["mac"])
+                            if found and found.ip != ip:
+                                moved(entry["mac"], ip, found.ip)
+                                ip = entry["ip"] = found.ip
+                                retry_at = 0.0
                         continue
 
                 # A newer frame may have arrived meanwhile (e.g. during a reconnect): use it
@@ -3070,7 +3234,8 @@ class MainWindow(QWidget):
             self.monitor_box.setCurrentIndex(monitor_index)
         if config:
             for d in config:
-                self.add_row(d.get("ip", ""), d.get("type", "Generic"), d.get("mappings"), d.get("edge", "all"))
+                self.add_row(d.get("ip", ""), d.get("type", "Generic"), d.get("mappings"), d.get("edge", "all"),
+                             mac=d.get("mac", ""))
         else:
             self.add_row()
 
@@ -3132,6 +3297,7 @@ class MainWindow(QWidget):
 
         # Connect controller signals
         self.controller.status_message.connect(self.on_status_message)
+        self.controller.device_moved.connect(self.on_device_moved)
         self.controller.started.connect(self.on_started)
         self.controller.stopped.connect(self.on_stopped)
         self.controller.stats_message.connect(self.on_stats_message)
@@ -3464,8 +3630,8 @@ class MainWindow(QWidget):
         except Exception as e:
             log.warning("Could not save smoothing: %s", e)
 
-    def add_row(self, ip="", type_name="Generic", mappings=None, edge="all"):
-        row = DeviceRow(ip, type_name, mappings, edge)
+    def add_row(self, ip="", type_name="Generic", mappings=None, edge="all", mac=""):
+        row = DeviceRow(ip, type_name, mappings, edge, mac=mac)
         row.delete_btn.clicked.connect(lambda _, r=row: self.remove_row(r))
         self.rows.addWidget(row)
 
@@ -3488,6 +3654,11 @@ class MainWindow(QWidget):
                 d = widget.get_data()
                 if d["ip"]:
                     data.append(d)
+        # Keep MACs learned while running (the rows only know the ones picked with Find)
+        known = {d["ip"]: d["mac"] for d in load_config()[0] if d.get("mac")}
+        for d in data:
+            if not d.get("mac") and known.get(d["ip"]):
+                d["mac"] = known[d["ip"]]
 
         monitor_index = self.monitor_box.currentIndex()
         save_config(data, monitor_index, self.stats_checkbox.isChecked(), self.letterbox_cfg, self._capture_mode)
@@ -3501,6 +3672,12 @@ class MainWindow(QWidget):
         self.hide()
 
     # Controller signal handlers
+
+    def on_device_moved(self, mac, ip):
+        for i in range(self.rows.count()):
+            widget = self.rows.itemAt(i).widget()
+            if isinstance(widget, DeviceRow) and widget.mac == mac:
+                widget.set_found_address(ip)
 
     def on_status_message(self, msg: str, is_error: bool):
         if is_error:
