@@ -2319,13 +2319,21 @@ class AmbilightController(QObject):
             self.device_moved.emit(mac, new_ip)
             self.status_message.emit(f"Device found at its new IP {new_ip} (was {old_ip}).", False)
 
-        # Devices saved without a MAC learn it once, so they can be followed later
-        if any(d.get("ip") and not d.get("mac") for d in config):
-            by_ip = {f.ip: f for f in (await search_network()).values()}
+        async def learn_macs():
+            """Devices saved without a MAC learn it once (in the background), so they can be
+            followed later if their IP changes."""
+            try:
+                by_ip = {f.ip: f for f in (await search_network()).values()}
+            except Exception as e:
+                log.debug("MAC lookup failed: %s", e)
+                return
             for d in config:
                 f = by_ip.get(d.get("ip"))
                 if f and not d.get("mac"):
                     d["mac"] = f.mac
+                    for entry in devices:
+                        if entry["ip"] == f.ip:
+                            entry["mac"] = f.mac
                     try:
                         remember_device_mac(f.ip, f.mac)
                     except OSError as e:
@@ -2347,7 +2355,7 @@ class AmbilightController(QObject):
                     if not ip:
                         raise ConnectionError("no IP saved")
                     dev = await asyncio.wait_for(connect_device(client, typ, ip), DEVICE_CONNECT_TIMEOUT_S)
-                except Exception as first_error:
+                except Exception:
                     # The router may have given it a new IP: look it up by MAC
                     found = (await search_network()).get(mac) if mac else None
                     if not found or found.ip == ip:
@@ -2560,7 +2568,7 @@ class AmbilightController(QObject):
                 if colors is None:
                     try:
                         await asyncio.wait_for(frame_ready.wait(), wait_s)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
                     ver, colors = bus.take_newer(seen)
                 if ver != seen and colors is not None:
@@ -2760,6 +2768,8 @@ class AmbilightController(QObject):
                         needs_reconnect = True
 
         tasks = [asyncio.create_task(device_sender(i)) for i in range(len(devices))]
+        if any(d.get("ip") and not d.get("mac") for d in config):
+            tasks.append(asyncio.create_task(learn_macs()))
         crashed = set()
 
         try:
@@ -2852,7 +2862,7 @@ class AmbilightController(QObject):
             reported = key
             if c.name == capture.CAPTURE_DXGI:
                 log.info("[capture] using DXGI (%s)", c.output_info)
-                self.capture_message.emit("DXGI capture")
+                self.capture_message.emit("DXGI capture, HDR" if getattr(c, "hdr", False) else "DXGI capture")
             elif reason is not None:
                 log.info("[capture] using GDI, DXGI failed: %s", reason)
                 if not fallback_notified:  # once per run (lock screen etc. can repeat it)

@@ -31,6 +31,8 @@ a = Analysis(
         'audio',
         'capture',
         'color',
+        'discovery',
+        'hdr',
         'music',
         'xmas',
         'letterbox',

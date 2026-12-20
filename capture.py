@@ -31,6 +31,8 @@ from typing import Protocol
 import mss
 import numpy as np
 
+import hdr
+
 _MSS = getattr(mss, "MSS", mss.mss)  # mss >= 10 deprecates mss.mss
 
 log = logging.getLogger("taposync.capture")
@@ -184,8 +186,12 @@ def _hresult(err) -> int:
 class DxgiCapture:
     name = CAPTURE_DXGI
 
-    def __init__(self, first_frame_timeout: float = DXGI_FIRST_FRAME_TIMEOUT):
+    def __init__(self, first_frame_timeout: float = DXGI_FIRST_FRAME_TIMEOUT, force_hdr: bool = False):
         self.first_frame_timeout = first_frame_timeout
+        self.force_hdr = force_hdr  # tests: take the HDR (float16) path on an SDR desktop too
+        self.hdr = False            # desktop duplicated as float16 scRGB and converted (see hdr.py)
+        self._hdr_conv = None
+        self._bpp = 4               # bytes per pixel of the duplicated surface
         self.fallback_reason = None
         self._lib = None
         self._device = None
@@ -240,10 +246,30 @@ class DxgiCapture:
         self._output = output
         self.output_info = f"{device.description.strip()} {output.devicename}"
 
+        # HDR desktop: duplicate it as float16 scRGB (the 8-bit copy Windows makes is washed out)
+        out6, desc1 = hdr.output_desc1(dxgi, output.output)
+        want_hdr = out6 is not None and (hdr.is_hdr(desc1) or self.force_hdr)
+
         sw, sh = output.surface_size  # unrotated texture size
+        dup = None
+        if want_hdr:
+            try:
+                formats = (ctypes.c_uint * 1)(hdr.DXGI_FORMAT_R16G16B16A16_FLOAT)
+                dup = ctypes.POINTER(dxgi.IDXGIOutputDuplication)()
+                out6.DuplicateOutput1(self._device, 0, 1, formats, ctypes.byref(dup))
+                white = hdr.sdr_white_nits(output.devicename)
+                self._hdr_conv = hdr.HdrConverter(white)
+                self.hdr, self._bpp = True, 8
+                self.output_info += f" HDR (SDR white {self._hdr_conv.sdr_white:.0f} nits)"
+                log.info("HDR desktop: capturing float16 scRGB, SDR white %.0f nits%s",
+                         self._hdr_conv.sdr_white, "" if white else " (default)")
+            except Exception as e:
+                log.warning("HDR capture not available (%s); colors may look washed out", e)
+                dup = None
+
         desc = d3d11.D3D11_TEXTURE2D_DESC()
         desc.Width, desc.Height = sw, sh
-        desc.Format = d3d11.DXGI_FORMAT_B8G8R8A8_UNORM
+        desc.Format = hdr.DXGI_FORMAT_R16G16B16A16_FLOAT if self.hdr else d3d11.DXGI_FORMAT_B8G8R8A8_UNORM
         desc.MipLevels = 1
         desc.ArraySize = 1
         desc.SampleDesc.Count = 1
@@ -257,19 +283,18 @@ class DxgiCapture:
         self._staging = staging
         self._surface = staging.QueryInterface(dxgi.IDXGISurface)
 
-        dup = ctypes.POINTER(dxgi.IDXGIOutputDuplication)()
-        output.output.DuplicateOutput(self._device, ctypes.byref(dup))
+        if dup is None:
+            dup = ctypes.POINTER(dxgi.IDXGIOutputDuplication)()
+            output.output.DuplicateOutput(self._device, ctypes.byref(dup))
         self._dup = dup
 
-        self._buf = np.empty((sh, sw, 4), dtype=np.uint8)
-        view = self._buf[..., 2::-1]  # BGRA -> RGB, zero-copy
-        rotation = output.rotation_angle
-        if rotation == 90:
-            view = np.rot90(view, axes=(1, 0))
-        elif rotation == 180:
-            view = np.rot90(view, k=2, axes=(0, 1))
-        elif rotation == 270:
-            view = np.rot90(view, axes=(0, 1))
+        self._rotation = output.rotation_angle
+        if self.hdr:
+            self._buf = np.empty((sh, sw, 4), dtype=np.float16)   # RGBA scRGB
+            view = self._rotate(np.empty(hdr.HdrConverter.output_shape(sh, sw) + (3,), dtype=np.uint8))
+        else:
+            self._buf = np.empty((sh, sw, 4), dtype=np.uint8)
+            view = self._rotate(self._buf[..., 2::-1])  # BGRA -> RGB, zero-copy
         self._view = view
         self._size = (int(view.shape[1]), int(view.shape[0]))
 
@@ -280,6 +305,15 @@ class DxgiCapture:
             if time.perf_counter() >= deadline:
                 raise DxgiNoFrame(f"DXGI delivered no frame in {self.first_frame_timeout:.0f} s")
         self._pending = True
+
+    def _rotate(self, view):
+        if self._rotation == 90:
+            return np.rot90(view, axes=(1, 0))
+        if self._rotation == 180:
+            return np.rot90(view, k=2, axes=(0, 1))
+        if self._rotation == 270:
+            return np.rot90(view, axes=(0, 1))
+        return view
 
     def _acquire(self, timeout_ms):
         """Copy a new desktop frame into _buf. False if the image did not change."""
@@ -319,10 +353,12 @@ class DxgiCapture:
             pitch = int(rect.Pitch)
             addr = ctypes.cast(rect.pBits, ctypes.c_void_p).value
             raw = (ctypes.c_uint8 * (pitch * sh)).from_address(addr)
-            src = np.frombuffer(raw, dtype=np.uint8).reshape(sh, pitch)[:, : sw * 4]
-            np.copyto(self._buf.reshape(sh, sw * 4), src)
+            src = np.frombuffer(raw, dtype=np.uint8).reshape(sh, pitch)[:, : sw * self._bpp]
+            np.copyto(self._buf.view(np.uint8).reshape(sh, sw * self._bpp), src)
         finally:
             self._surface.Unmap()
+        if self.hdr:
+            self._view = self._rotate(self._hdr_conv.convert(self._buf))
 
     def grab(self, timeout_ms: int = 0) -> np.ndarray | None:
         if self._dup is None:
