@@ -1,8 +1,8 @@
-﻿# Build TapsyncHP: lint, run every check, then the exe (and optionally the installer).
+﻿# Build TapsyncSHP: lint, run every check, then the exe (and optionally the installer).
 # Stops at the first failure, so a broken build is never produced.
 #
-#   .\build.ps1                     # dist\TapsyncHP\TapsyncHP.exe
-#   .\build.ps1 -Installer          # + dist\TapsyncHP-<version>-Setup.exe (needs Inno Setup 6)
+#   .\build.ps1                     # dist\TapsyncSHP\TapsyncSHP.exe
+#   .\build.ps1 -Installer          # + dist\TapsyncSHP-<version>-Setup.exe (needs Inno Setup 6)
 #   .\build.ps1 -SkipTests          # only when you know what you are doing
 param(
     [string]$DistPath = "dist",
@@ -26,7 +26,7 @@ Invoke-Step "Lint (ruff)" { & $py -m ruff check . }
 if (-not $SkipTests) {
     Invoke-Step "Tests" { & $py tools/run_tests.py }
 }
-Invoke-Step "PyInstaller" { & $py -m PyInstaller --clean --noconfirm --distpath $DistPath TapsyncHP.spec }
+Invoke-Step "PyInstaller" { & $py -m PyInstaller --clean --noconfirm --distpath $DistPath TapsyncSHP.spec }
 
 if ($Installer) {
     $version = (Select-String -Path settings.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
@@ -36,6 +36,6 @@ if ($Installer) {
         "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { Write-Host "Inno Setup 6 not found (https://jrsoftware.org/isdl.php)" -ForegroundColor Red; exit 1 }
-    Invoke-Step "Installer" { & $iscc "/DAppVersion=$version" "/DSourceDir=$DistPath\TapsyncHP" installer.iss }
+    Invoke-Step "Installer" { & $iscc "/DAppVersion=$version" "/DSourceDir=$DistPath\TapsyncSHP" installer.iss }
 }
 Write-Host "Build OK" -ForegroundColor Green

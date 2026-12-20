@@ -1,5 +1,5 @@
 # UTF-8
-# PyInstaller version resource for TapsyncHP.exe (referenced from TapsyncHP.spec).
+# PyInstaller version resource for TapsyncSHP.exe (referenced from TapsyncSHP.spec).
 # Keep filevers/prodvers and the FileVersion/ProductVersion strings in sync on each release.
 VSVersionInfo(
   ffi=FixedFileInfo(
@@ -17,13 +17,13 @@ VSVersionInfo(
       StringTable(
         '040904B0',
         [
-          StringStruct('CompanyName', 'TapsyncHP contributors (based on TapoSync by Plazor26)'),
-          StringStruct('FileDescription', 'TapsyncHP - screen-reactive lighting for Tapo devices'),
+          StringStruct('CompanyName', 'TapsyncSHP contributors (based on TapoSync by Plazor26)'),
+          StringStruct('FileDescription', 'TapsyncSHP - screen-reactive lighting for Tapo devices'),
           StringStruct('FileVersion', '6.0.0.0'),
-          StringStruct('InternalName', 'TapsyncHP'),
+          StringStruct('InternalName', 'TapsyncSHP'),
           StringStruct('LegalCopyright', 'Licensed under the GNU General Public License v3.0 (GPL-3.0)'),
-          StringStruct('OriginalFilename', 'TapsyncHP.exe'),
-          StringStruct('ProductName', 'TapsyncHP'),
+          StringStruct('OriginalFilename', 'TapsyncSHP.exe'),
+          StringStruct('ProductName', 'TapsyncSHP'),
           StringStruct('ProductVersion', '6.0.0.0'),
           StringStruct('Comments', 'Free and open source software, GPL-3.0')
         ]

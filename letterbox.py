@@ -1,4 +1,4 @@
-"""Black-bar (letterbox / pillarbox) cropping for TapsyncHP.
+"""Black-bar (letterbox / pillarbox) cropping for TapsyncSHP.
 
 Pure helpers (no Qt / mss): the capture thread resolves the configured mode to
 a pixel crop for the captured frame and samples borders on the active region

@@ -34,7 +34,7 @@ jobs:
 
       - name: Build exe
         if: startsWith(github.ref, 'refs/tags/v')
-        run: pyinstaller --clean --noconfirm TapsyncHP.spec
+        run: pyinstaller --clean --noconfirm TapsyncSHP.spec
 
       - name: Build installer
         if: startsWith(github.ref, 'refs/tags/v')
@@ -42,14 +42,14 @@ jobs:
         run: |
           choco install innosetup -y --no-progress
           $version = "${{ github.ref_name }}".TrimStart("v")
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DSourceDir=dist\TapsyncHP" installer.iss
-          Compress-Archive -Path dist/TapsyncHP/* -DestinationPath "dist/TapsyncHP-$version-portable.zip"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DSourceDir=dist\TapsyncSHP" installer.iss
+          Compress-Archive -Path dist/TapsyncSHP/* -DestinationPath "dist/TapsyncSHP-$version-portable.zip"
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/TapsyncHP-*-Setup.exe
-            dist/TapsyncHP-*-portable.zip
+            dist/TapsyncSHP-*-Setup.exe
+            dist/TapsyncSHP-*-portable.zip
           generate_release_notes: true

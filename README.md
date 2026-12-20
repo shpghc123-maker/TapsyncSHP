@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/icon.ico" width="96" alt="TapsyncHP icon">
+  <img src="assets/icon.ico" width="96" alt="TapsyncSHP icon">
 </p>
 
-<h1 align="center">TapsyncHP</h1>
+<h1 align="center">TapsyncSHP</h1>
 
 <p align="center">
   Real-time screen-reactive ambient lighting for TP-Link Tapo smart bulbs and light strips.
@@ -11,20 +11,20 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/shpghc123-maker/TapsyncHP?style=flat-square&label=download&color=blue" alt="Download"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/shpghc123-maker/TapsyncHP?style=flat-square&color=green" alt="GPL-3.0"></a>
-  <a href="../../actions/workflows/build-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/shpghc123-maker/TapsyncHP/build-release.yml?style=flat-square&label=build" alt="Build"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/shpghc123-maker/TapsyncSHP?style=flat-square&label=download&color=blue" alt="Download"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/shpghc123-maker/TapsyncSHP?style=flat-square&color=green" alt="GPL-3.0"></a>
+  <a href="../../actions/workflows/build-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/shpghc123-maker/TapsyncSHP/build-release.yml?style=flat-square&label=build" alt="Build"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
 </p>
 
 ---
 
-TapsyncHP captures the dominant color from your screen in real time and pushes it to your Tapo smart lights over the local network — turning your room into a reactive, immersive environment for gaming, movies, or everyday use.
+TapsyncSHP captures the dominant color from your screen in real time and pushes it to your Tapo smart lights over the local network — turning your room into a reactive, immersive environment for gaming, movies, or everyday use.
 
 It runs entirely offline. Your credentials stay on your machine. Nothing is ever uploaded.
 
-TapsyncHP is a modified and extended version of [TapoSync](https://github.com/Plazor26/TapoSync) by Plazor26, released under the same GPL-3.0 license.
+TapsyncSHP is a modified and extended version of [TapoSync](https://github.com/Plazor26/TapoSync) by Plazor26, released under the same GPL-3.0 license.
 
 ## Features
 
@@ -32,11 +32,11 @@ TapsyncHP is a modified and extended version of [TapoSync](https://github.com/Pl
 - **Multi-device control** — drive multiple Tapo bulbs and light strips simultaneously over async I/O
 - **Frosted glass UI** — Windows acrylic blur composited via the undocumented `SetWindowCompositionAttribute` Win32 API
 - **System tray integration** — minimize-to-tray with full background operation and tray notifications
-- **Finds your lights by itself** — **Find** lists the Tapo lights on your network (a local broadcast, no login), and a light is then followed by its MAC address: if the router gives it a new IP, TapsyncHP finds it again and saves the new address
+- **Finds your lights by itself** — **Find** lists the Tapo lights on your network (a local broadcast, no login), and a light is then followed by its MAC address: if the router gives it a new IP, TapsyncSHP finds it again and saves the new address
 - **HDR aware** — with Windows HDR on, the desktop is captured in 16-bit (scRGB) and converted with Windows' own SDR white level, so colors are not washed out
 - **Strip zones** — map strip segments to the screen borders, center lines or 12 vertical columns (zigzag walls), with named profiles
 - **Music and Christmas modes** — a graphic equalizer and beat effects from whatever the PC plays, or Christmas light scenes
-- **Smart failure recovery** — each device is retried on its own (session refresh or full reconnect every 2 s) with a non-blocking notice after 20 s without response; only when every device has been unreachable for 20 s does TapsyncHP stop and warn
+- **Smart failure recovery** — each device is retried on its own (session refresh or full reconnect every 2 s) with a non-blocking notice after 20 s without response; only when every device has been unreachable for 20 s does TapsyncSHP stop and warn
 - **Installer or portable** — per-user installer (no admin rights) or a portable folder
 - **Zero telemetry** — no cloud, no analytics, no network calls beyond your local Wi-Fi
 
@@ -44,18 +44,18 @@ TapsyncHP is a modified and extended version of [TapoSync](https://github.com/Pl
 
 **[Download the latest release](../../releases/latest)**:
 
-- `TapsyncHP-<version>-Setup.exe` — installer (per user, no admin rights; optional desktop icon and start with Windows). Updates install over the previous version and keep your settings.
-- `TapsyncHP-<version>-portable.zip` — extract anywhere and run `TapsyncHP.exe`.
+- `TapsyncSHP-<version>-Setup.exe` — installer (per user, no admin rights; optional desktop icon and start with Windows). Updates install over the previous version and keep your settings.
+- `TapsyncSHP-<version>-portable.zip` — extract anywhere and run `TapsyncSHP.exe`.
 
 No Python needed. Windows may show a SmartScreen warning because the exe is not code-signed: choose *More info → Run anyway*.
 
 ## Usage
 
-1. Launch `TapsyncHP.exe`
+1. Launch `TapsyncSHP.exe`
 2. Click **Credentials** and enter your TP-Link Tapo email and password
 3. Click **Find** next to a device and pick your light (or type its IP and select the model)
 4. Click **Save & Start**
-5. Minimize — TapsyncHP continues from the system tray
+5. Minimize — TapsyncSHP continues from the system tray
 
 **Black bars (letterbox / pillarbox):** when watching a 2.39:1 movie on a 16:9 screen, the borders must be sampled from the real picture instead of the black bars. The default **Auto** mode (also in the tray menu) detects the bars every 250 ms on the reduced full frame: new bars are applied only after 1.5 s of consistent detections (fades to black and dark scenes don't shrink the picture), while bars disappearing (movie ends, back to the desktop) are applied immediately; subtitles drawn inside the bottom bar are ignored and detected bars snap to the presets below. The status label shows e.g. `Letterbox (auto): 12.8 % ↕ (≈2.39:1)`. You can also pick a fixed preset (`1.85:1`, `2.00:1`, `2.35:1`, `2.39:1 / 2.40:1`, `4:3`), resolved against the captured display's real resolution, or **Custom…** to enter each bar as a % of the screen. Changes apply instantly while running and are saved immediately. The active region always keeps at least 30 % of the screen height and width (auto crops at most 35 % per side). `python tools/test_letterbox.py` checks the detector and the hysteresis on synthetic frames.
 
@@ -73,7 +73,7 @@ Since 5.6 the columns have their own, lighter filters: a column holds only 4-5 s
 
 **Colores: Natural / Vivos:** *Natural* (default) is each zone's average color, as always. *Vivos* gives saturated, bright pixels more weight (their hue and saturation sums count 1 + 8·(s·v)² times), so a small vivid object over a gray or dark background keeps its full color instead of turning pale (on gray: 100 % saturation instead of ~83 %). Acts at once and is saved as `color_weighting` (`"natural"` / `"vivid"`) under `tuning`; not used by the Christmas mode.
 
-**Retener destellos:** an L930 takes ~0.4 s per update, so a flash shorter than that could appear and vanish between two updates and never reach the strip (a 120 ms flash was lost ~3 times out of 4 with a busy strip). With this checkbox (on by default, video mode) TapsyncHP keeps the last second of computed frames; for each update it looks at the frames shown since the previous one and, segment by segment, sends the most striking one when it beats the current picture by 15 points of brightness or of saturation·brightness and was not sent already. The held segment goes out unsmoothed in that update and is back to the current picture in the next. It never adds updates (a still picture sends exactly as before) and it does not hold back scene cuts: after a cut only the new scene counts, unless the picture came back to how it was (a whole-screen flash). Saved as `hold_flashes` under `tuning`; `python tools/test_zigzag_color.py` checks all of the above with synthetic videos and a fake strip.
+**Retener destellos:** an L930 takes ~0.4 s per update, so a flash shorter than that could appear and vanish between two updates and never reach the strip (a 120 ms flash was lost ~3 times out of 4 with a busy strip). With this checkbox (on by default, video mode) TapsyncSHP keeps the last second of computed frames; for each update it looks at the frames shown since the previous one and, segment by segment, sends the most striking one when it beats the current picture by 15 points of brightness or of saturation·brightness and was not sent already. The held segment goes out unsmoothed in that update and is back to the current picture in the next. It never adds updates (a still picture sends exactly as before) and it does not hold back scene cuts: after a cut only the new scene counts, unless the picture came back to how it was (a whole-screen flash). Saved as `hold_flashes` under `tuning`; `python tools/test_zigzag_color.py` checks all of the above with synthetic videos and a fake strip.
 
 **Dark videos:** two sliders under the selectors. **Brillo mínimo** (0-60 %) spreads the brightness of every lit segment over [minimum, 100 %], so dark scenes never get too dim; pure black (bars, fades to black) still turns the strip off. **Realce de oscuros** (0-100) lifts the dark parts of the picture and leaves the bright ones. Both are 0 by default (no change), act at once while running, apply to the two screen modes (video and soft) and are saved as `min_brightness` / `dark_boost` under `tuning`.
 
@@ -92,22 +92,22 @@ In the test video (slow changes, a cut every ~3 s, 395 ms writes) the strip was 
 
 **Statistics:** the **Mostrar estadísticas** checkbox shows a one-line timing summary in the window and logs it about once per second as `[stats]` (capture backend, FPS, capture/compute p50/p95, send time and rate per device, frame age, dropped/skipped frames, errors). It is on by default when running from source and off in the exe.
 
-**Device problems:** if one device stops answering (unplugged, out of Wi-Fi range), the others keep syncing; after 20 s a non-blocking notice "Device 192.168.1.40 not responding; retrying…" is shown and TapsyncHP keeps retrying every 2 s (with a full reconnect), switching it back on by itself when it returns. Only when **all** devices have had no successful update for 20 s does TapsyncHP stop and show "TapsyncHP lost control of all devices…". On Stop/Quit every device is switched off (at most 3 s each, in parallel).
+**Device problems:** if one device stops answering (unplugged, out of Wi-Fi range), the others keep syncing; after 20 s a non-blocking notice "Device 192.168.1.40 not responding; retrying…" is shown and TapsyncSHP keeps retrying every 2 s (with a full reconnect), switching it back on by itself when it returns. Only when **all** devices have had no successful update for 20 s does TapsyncSHP stop and show "TapsyncSHP lost control of all devices…". On Stop/Quit every device is switched off (at most 3 s each, in parallel).
 
-TapsyncHP stores these files next to the executable:
+TapsyncSHP stores these files next to the executable:
 
 | File | Purpose |
 |---|---|
 | `.env` | Tapo credentials (local only, never uploaded) |
 | `tapo_devices.json` | Device and display configuration plus the options above (see below) |
-| `tapsynchp.log` | Only in the exe (no console): rotating log, max 1 MB × 3 files (`tapsynchp.log`, `.1`, `.2`) |
+| `tapsyncshp.log` | Only in the exe (no console): rotating log, max 1 MB × 3 files (`tapsyncshp.log`, `.1`, `.2`) |
 
 `tapo_devices.json` keys (every key is optional; missing keys use the default, and files from older versions — just `monitor` + `devices`, or even the original flat list of devices — still load):
 
 | Key | Default | Meaning |
 |---|---|---|
 | `monitor` | `0` | Display index in the **Display** selector |
-| `devices` | `[]` | List of `{"ip", "type", "edge", "mappings", "mac"}` (`mac` lets TapsyncHP find the device again when its IP changes): `type` is `L920`/`L930`/`L530`/`L535`/`L630`/`Generic`; `edge` (bulbs) is `all`/`top`/`bottom`/`left`/`right`; `mappings` (strips) is a list of `{"start", "end", "edge", "reverse"}` segment ranges |
+| `devices` | `[]` | List of `{"ip", "type", "edge", "mappings", "mac"}` (`mac` lets TapsyncSHP find the device again when its IP changes): `type` is `L920`/`L930`/`L530`/`L535`/`L630`/`Generic`; `edge` (bulbs) is `all`/`top`/`bottom`/`left`/`right`; `mappings` (strips) is a list of `{"start", "end", "edge", "reverse"}` segment ranges |
 | `show_stats` | `true` from source, `false` in the exe | **Mostrar estadísticas** checkbox |
 | `letterbox` | `{"mode": "auto"}` | `{"mode": "off" \| "preset:<ratio>" \| "custom" \| "auto", "top", "bottom", "left", "right"}`, side fractions 0–0.45 (used by `custom`) |
 | `capture` | `"auto"` | `"auto"` \| `"dxgi"` \| `"gdi"` |
@@ -115,10 +115,10 @@ TapsyncHP stores these files next to the executable:
 
 `tuning` fields: `smoothing` (`"off"`/`"low"`/`"medium"`/`"high"`, default `"medium"`), `hue_eps` (4.0°) and `sv_eps` (3.0 %) — smaller color changes are not sent —, `keepalive_s` (2.0, resend the last color this often even if nothing changed), `win_timer_1ms` (`true`, 1 ms Windows timer resolution while syncing) `boost_priority` (`true`, above-normal process priority while syncing), `gamma` (1.4, strip brightness curve: 1.0 = linear, higher = darker shadows, 0.5-3.0) and `fixed_effect_id` (`true`, reuse one effect id per strip; `false` = a new random id per frame), `mode` (`"video"`/`"soft"`/`"music"`, set by the **Modo** selector), `music_effect` / `music_palette` (set by **Efecto** / **Paleta**), `music_lead` (0.8), `xmas_scene` (set by **Efecto** in the Christmas mode), `soft_s` (0.8) and `soft_blur` (1.5) for the soft mode — higher = slower / more mixing between segments —, `trail_s` (0.5, strips: seconds a segment takes to fade out after a moving object leaves it; 0 = off), `spread` (1.0, strips: how much bright segments spill onto dark neighbours; 0 = off), `column_blend` (0.0, spatial blend of the 12 columns: side weight of a [a, 1-2a, a] kernel, 0-0.45), `column_overlap` (0.1, window overlap of column segments, 0-0.5; the borders use 0.5), `column_spread` (0.0, spill in the columns; 1.0 = like the borders), `column_trail_s` (0.25, longest trail in the columns), `hold_flashes` (`true`, **Retener destellos**), `color_weighting` (`"natural"`/`"vivid"`, **Colores**), `response` (`"fast"`/`"balanced"`/`"smooth"`, default `"balanced"`, **Respuesta**), `hw_transition` (`false`, experimental: strips fade between frames by themselves, slower) and `transition_ms` (350, length of that fade; whole-scene cuts always use 0).
 
-**Logging / debugging:** messages go to the console when running from source (and to `tapsynchp.log` in the exe). Set the environment variable `TAPSYNCHP_DEBUG=1` to also log debug details (timer/priority tweaks, retry attempts) and the `[stats]` line even when the checkbox is off:
+**Logging / debugging:** messages go to the console when running from source (and to `tapsyncshp.log` in the exe). Set the environment variable `TAPSYNCSHP_DEBUG=1` to also log debug details (timer/priority tweaks, retry attempts) and the `[stats]` line even when the checkbox is off:
 
 ```powershell
-$env:TAPSYNCHP_DEBUG = "1"; python TapsyncHP.py
+$env:TAPSYNCSHP_DEBUG = "1"; python TapsyncSHP.py
 ```
 
 ## Architecture
@@ -156,7 +156,7 @@ $env:TAPSYNCHP_DEBUG = "1"; python TapsyncHP.py
 └──────────────────────────────────────────────────────────────┘
 ```
 
-**Modules:** `TapsyncHP.py` (entry point) · `gui.py` (main window, dialogs, tray) · `zones.py` (zone mapping dialog) · `engine.py` (capture loop and device senders, no widgets) · `settings.py` (paths, logging, config and `.env`) · `color.py` (color pipeline) · `capture.py` + `hdr.py` (DXGI/GDI capture, HDR conversion) · `discovery.py` (finding lights on the LAN) · `letterbox.py`, `audio.py`, `music.py`, `xmas.py`.
+**Modules:** `TapsyncSHP.py` (entry point) · `gui.py` (main window, dialogs, tray) · `zones.py` (zone mapping dialog) · `engine.py` (capture loop and device senders, no widgets) · `settings.py` (paths, logging, config and `.env`) · `color.py` (color pipeline) · `capture.py` + `hdr.py` (DXGI/GDI capture, HDR conversion) · `discovery.py` (finding lights on the LAN) · `letterbox.py`, `audio.py`, `music.py`, `xmas.py`.
 
 **Key design decisions:**
 
@@ -188,8 +188,8 @@ pip install -r requirements.txt ruff
 .\build.ps1 -Installer    # also the installer (needs Inno Setup 6)
 ```
 
-Output: `dist/TapsyncHP/TapsyncHP.exe` with its dependencies in `dist/TapsyncHP/_internal/`.
-`.env`, `tapo_devices.json` and `tapsynchp.log` are created next to `TapsyncHP.exe`.
+Output: `dist/TapsyncSHP/TapsyncSHP.exe` with its dependencies in `dist/TapsyncSHP/_internal/`.
+`.env`, `tapo_devices.json` and `tapsyncshp.log` are created next to `TapsyncSHP.exe`.
 
 - **Version info:** the exe's file properties (version, description, GPL-3.0 notice) come from
   `version_info.txt`. Bump `filevers`/`prodvers` and the `FileVersion`/`ProductVersion` strings there
@@ -197,7 +197,7 @@ Output: `dist/TapsyncHP/TapsyncHP.exe` with its dependencies in `dist/TapsyncHP/
 - **UPX (optional):** if `upx` is on the `PATH` the build compresses binaries with it; otherwise UPX
   is skipped automatically. To use it, download it from <https://upx.github.io/> and add its folder
   to the `PATH`.
-- **Warnings:** check `build/TapsyncHP/warn-TapsyncHP.txt`. Entries for `numpy._core.*`,
+- **Warnings:** check `build/TapsyncSHP/warn-TapsyncSHP.txt`. Entries for `numpy._core.*`,
   `ctypes._C*`, `tapo.ApiClient` / `tapo.requests.*` (classes exported by the native `tapo`
   module) and `IPython` (only used by `dotenv.ipython`) are harmless.
 
@@ -235,6 +235,16 @@ git push origin v1.0.0
 | Packaging | PyInstaller (single-folder build) + Inno Setup installer |
 | CI/CD | GitHub Actions (checks on every push, tag-triggered build + release) |
 
+## Support the project
+
+TapsyncSHP is free and open source, made in spare time. If it makes your setup better and you want to give something back, any amount helps keep it updated for new Tapo models and firmware:
+
+- ☕ **Donate:** *donation link coming soon*
+- ⭐ **Star the repo** — it helps other Tapo owners find it
+- 🐞 **Report bugs and share your setup** in [Issues](../../issues) (which model, how the strip is laid out)
+
+The **Support ♥** button in the app and in the tray menu opens this section.
+
 ## Contributing
 
 Pull requests, bug reports, and feature suggestions are welcome. Open an issue or submit a PR.
@@ -244,12 +254,12 @@ All contributions must be compatible with the GPL-3.0 license.
 ## License
 
 Copyright (C) 2025 Plazor (original TapoSync)
-Copyright (C) 2026 TapsyncHP contributors (modifications)
+Copyright (C) 2026 TapsyncSHP contributors (modifications)
 
-TapsyncHP is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+TapsyncSHP is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
 This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the [GNU General Public License](LICENSE) for more details.
 
 ## Disclaimer
 
-TapsyncHP is an independent project and is not affiliated with, endorsed by, or connected to TP-Link, Tapo, or HP Inc. All trademarks and product names are the property of their respective owners.
+TapsyncSHP is an independent project and is not affiliated with, endorsed by, or connected to TP-Link, Tapo, or HP Inc. All trademarks and product names are the property of their respective owners.

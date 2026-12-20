@@ -31,7 +31,7 @@ MANIFEST
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
-!TapsyncHP.spec
+!TapsyncSHP.spec
 !TapoSync.spec
 
 # Installer logs
@@ -188,4 +188,4 @@ docs.md
 tools/captures/
 # rotated logs (*.log covers the current one)
 taposync.log.*
-tapsynchp.log.*
+tapsyncshp.log.*

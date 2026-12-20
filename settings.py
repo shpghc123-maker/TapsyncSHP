@@ -37,6 +37,9 @@ from music import (
 from xmas import DEFAULT_SCENE, normalize_scene
 
 APP_VERSION = "6.0"
+PROJECT_URL = "https://github.com/shpghc123-maker/TapsyncSHP"
+# The donation links live on the project page, so they can change without a new exe.
+SUPPORT_URL = PROJECT_URL + "#support-the-project"
 
 
 
@@ -61,11 +64,11 @@ def _runtime_path(filename):
 
 
 CONFIG_FILE = _runtime_path("tapo_devices.json")
-LOG_FILE = _runtime_path("tapsynchp.log")
+LOG_FILE = _runtime_path("tapsyncshp.log")
 LOG_MAX_BYTES = 1_000_000
-LOG_BACKUP_COUNT = 2  # tapsynchp.log + .1 + .2 -> at most 3 files of 1 MB
+LOG_BACKUP_COUNT = 2  # tapsyncshp.log + .1 + .2 -> at most 3 files of 1 MB
 
-log = logging.getLogger("tapsynchp")
+log = logging.getLogger("tapsyncshp")
 
 # Initial load of .env if present
 load_dotenv(_runtime_path(".env"))
@@ -76,14 +79,14 @@ load_dotenv(_runtime_path(".env"))
 # -----------------------------
 
 def debug_env_enabled():
-    return os.getenv("TAPSYNCHP_DEBUG", "").strip() == "1"
+    return os.getenv("TAPSYNCSHP_DEBUG", "").strip() == "1"
 
 
 def setup_logging():
-    """Configure the "tapsynchp" logger: INFO by default, DEBUG with TAPSYNCHP_DEBUG=1.
+    """Configure the "tapsyncshp" logger: INFO by default, DEBUG with TAPSYNCSHP_DEBUG=1.
 
     A frozen build without a console (windowed exe) writes to a rotating
-    tapsynchp.log next to the executable instead of stdout.
+    tapsyncshp.log next to the executable instead of stdout.
     """
     log.setLevel(logging.DEBUG if debug_env_enabled() else logging.INFO)
     if log.handlers:

@@ -1,5 +1,5 @@
 """
-Christmas lights mode for TapsyncHP.
+Christmas lights mode for TapsyncSHP.
 
 Scenes are built on the ideas of the classic holiday LED effects, above all
 Mark Kriegsman's TwinkleFOX (FastLED): every light keeps its own clock, speed and

@@ -9,8 +9,17 @@ import threading
 import time
 
 import mss
-from PyQt6.QtCore import QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QActionGroup, QBrush, QColor, QIcon, QPainter, QPalette, QPen
+from PyQt6.QtCore import QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import (
+    QActionGroup,
+    QBrush,
+    QColor,
+    QDesktopServices,
+    QIcon,
+    QPainter,
+    QPalette,
+    QPen,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -61,6 +70,7 @@ from settings import (
     RESPONSE_SMOOTH,
     RESPONSES,
     STRIP_SEGMENTS,
+    SUPPORT_URL,
     ZONE_DEVICE_TYPES,
     credentials_exist,
     get_credentials,
@@ -413,7 +423,7 @@ class MainWindow(QWidget):
         self.controller.set_letterbox(self.letterbox_cfg)
 
         self.setObjectName("RootPanel")
-        self.setWindowTitle("TapsyncHP")
+        self.setWindowTitle("TapsyncSHP")
         self.setMinimumSize(520, 480)
 
         if self.app_icon is not None:
@@ -427,7 +437,7 @@ class MainWindow(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
 
-        title = QLabel("TapsyncHP")
+        title = QLabel("TapsyncSHP")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet("font-size: 20px; font-weight: bold;")
         layout.addWidget(title)
@@ -650,9 +660,14 @@ class MainWindow(QWidget):
         quit_btn = QPushButton("Quit")
         quit_btn.clicked.connect(self.quit_app)
 
+        support_btn = QPushButton("Support \u2665")
+        support_btn.setToolTip("TapsyncSHP is free. If it is useful to you, you can support it here.")
+        support_btn.clicked.connect(open_support_page)
+
         buttons.addWidget(add_btn)
         buttons.addWidget(creds_btn)
         buttons.addWidget(start_btn)
+        buttons.addWidget(support_btn)
         buttons.addWidget(quit_btn)
 
         layout.addLayout(buttons)
@@ -688,7 +703,7 @@ class MainWindow(QWidget):
         layout.addWidget(self.stats_checkbox)
 
         # Small footer for open source vibe
-        footer = QLabel(f"TapsyncHP {APP_VERSION} • Free & open source")
+        footer = QLabel(f"TapsyncSHP {APP_VERSION} • Free & open source")
         footer.setAlignment(Qt.AlignmentFlag.AlignRight)
         footer.setStyleSheet("opacity: 0.6; font-size: 10px;")
         layout.addWidget(footer)
@@ -1084,7 +1099,7 @@ class MainWindow(QWidget):
             # For non-error messages we keep it short; detailed text shows in popups
             self.status_label.setText("Status: " + msg.split("\n")[0])
         if is_error:
-            QMessageBox.warning(self, "TapsyncHP", msg)
+            QMessageBox.warning(self, "TapsyncSHP", msg)
 
     def _running_status(self):
         if self._capture_desc:
@@ -1130,6 +1145,11 @@ class MainWindow(QWidget):
 # System Tray Icon
 # -----------------------------
 
+def open_support_page():
+    """Open the project's "Support the project" section (donation links) in the browser."""
+    QDesktopServices.openUrl(QUrl(SUPPORT_URL))
+
+
 class TrayIcon(QSystemTrayIcon):
     def __init__(self, controller: AmbilightController, window: MainWindow, app_icon: QIcon | None):
         if app_icon is not None:
@@ -1145,8 +1165,8 @@ class TrayIcon(QSystemTrayIcon):
 
         menu.addAction("Open Control Panel", self.open_window)
         menu.addAction("Configure Credentials", self.open_credentials)
-        menu.addAction("Start TapsyncHP", self.start_tapsynchp)
-        menu.addAction("Stop TapsyncHP", self.stop_tapsynchp)
+        menu.addAction("Start TapsyncSHP", self.start_tapsyncshp)
+        menu.addAction("Stop TapsyncSHP", self.stop_tapsyncshp)
         menu.addSeparator()
 
         bars_menu = menu.addMenu("Black bars")
@@ -1163,11 +1183,12 @@ class TrayIcon(QSystemTrayIcon):
         self._sync_letterbox_actions()
 
         menu.addSeparator()
+        menu.addAction("Support TapsyncSHP \u2665", open_support_page)
         menu.addAction("Quit", self.quit_app)
 
         self._menu = menu  # keep the menu (and its submenu) alive
         self.setContextMenu(menu)
-        self.setToolTip("TapsyncHP")
+        self.setToolTip("TapsyncSHP")
 
         self.activated.connect(self.on_activated)
 
@@ -1189,7 +1210,7 @@ class TrayIcon(QSystemTrayIcon):
         dlg = CredentialsDialog(self.window)
         dlg.exec()
 
-    def start_tapsynchp(self):
+    def start_tapsyncshp(self):
         if not ensure_credentials(self.window):
             QMessageBox.warning(self.window, "Credentials required", "Please configure Tapo credentials first.")
             return
@@ -1202,7 +1223,7 @@ class TrayIcon(QSystemTrayIcon):
 
         self.controller.start(config, monitor_index)
 
-    def stop_tapsynchp(self):
+    def stop_tapsyncshp(self):
         self.controller.stop()
 
     def quit_app(self):
@@ -1214,7 +1235,7 @@ class TrayIcon(QSystemTrayIcon):
 
     def on_status_message(self, msg: str, is_error: bool):
         icon = QSystemTrayIcon.MessageIcon.Critical if is_error else QSystemTrayIcon.MessageIcon.Information
-        self.showMessage("TapsyncHP", msg, icon, 5000)
+        self.showMessage("TapsyncSHP", msg, icon, 5000)
 
 
 QUIT_MAX_WAIT_S = 6.0  # extra time Quit gives the worker to turn devices off

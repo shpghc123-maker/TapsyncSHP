@@ -1,9 +1,9 @@
 """
-TapsyncHP
+TapsyncSHP
 Screen-reactive lighting for Tapo smart bulbs & light strips on Windows.
 
 Your Tapo lights follow the picture on your monitor in real time (and the
-music, or Christmas scenes). Set your devices once and TapsyncHP runs from
+music, or Christmas scenes). Set your devices once and TapsyncSHP runs from
 the tray.
 
 Based on TapoSync by Plazor26 (GPL-3.0); see README.md.

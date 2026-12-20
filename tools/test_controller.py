@@ -429,9 +429,9 @@ def run_all_lost_checks(controller, events, session_only):
     t_down = time.monotonic()
     target = NET.session_err if session_only else NET.offline
     target.update({STRIP, BULB})
-    ok = wait_until(lambda: events.find("TapsyncHP lost control of all devices", t_down), engine.ALL_DEVICES_LOST_S + 3)
+    ok = wait_until(lambda: events.find("TapsyncSHP lost control of all devices", t_down), engine.ALL_DEVICES_LOST_S + 3)
     check(ok, f"lost-control error after {time.monotonic() - t_down:.1f} s")
-    hits = events.find("TapsyncHP lost control of all devices", t_down)
+    hits = events.find("TapsyncSHP lost control of all devices", t_down)
     check(bool(hits) and hits[0][2], "lost-control message is an error popup")
     if session_only:
         check(NET.refreshes.get(STRIP, 0) > 0, "refresh_session was called (and did not count as success)")
@@ -440,7 +440,7 @@ def run_all_lost_checks(controller, events, session_only):
 
 def main():
     QCoreApplication(sys.argv)
-    tmp = tempfile.mkdtemp(prefix="tapsynchp-test-")
+    tmp = tempfile.mkdtemp(prefix="tapsyncshp-test-")
     settings.setup_logging()
     recorder = Recorder()
     settings.log.addHandler(recorder)

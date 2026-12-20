@@ -1,9 +1,9 @@
-; Inno Setup script for TapsyncHP (https://jrsoftware.org/isinfo.php)
+; Inno Setup script for TapsyncSHP (https://jrsoftware.org/isinfo.php)
 ;
 ;   build.ps1 -Installer      builds the exe, then this installer
-;   ISCC.exe /DAppVersion=6.0 /DSourceDir=dist\TapsyncHP installer.iss
+;   ISCC.exe /DAppVersion=6.0 /DSourceDir=dist\TapsyncSHP installer.iss
 ;
-; Per-user install (no admin rights) into %LOCALAPPDATA%\Programs\TapsyncHP, so
+; Per-user install (no admin rights) into %LOCALAPPDATA%\Programs\TapsyncSHP, so
 ; the app can keep writing tapo_devices.json / .env / logs next to the exe, and
 ; an update installs over the old version without touching those files.
 
@@ -11,24 +11,24 @@
   #define AppVersion "0.0"
 #endif
 #ifndef SourceDir
-  #define SourceDir "dist\TapsyncHP"
+  #define SourceDir "dist\TapsyncSHP"
 #endif
 
 [Setup]
 AppId={{6C2E7B4E-3E1A-4F59-9D0B-7A5E2C1F8B31}
-AppName=TapsyncHP
+AppName=TapsyncSHP
 AppVersion={#AppVersion}
-AppVerName=TapsyncHP {#AppVersion}
-AppPublisher=TapsyncHP contributors
-AppPublisherURL=https://github.com/shpghc123-maker/TapsyncHP
-AppSupportURL=https://github.com/shpghc123-maker/TapsyncHP/issues
-DefaultDirName={localappdata}\Programs\TapsyncHP
+AppVerName=TapsyncSHP {#AppVersion}
+AppPublisher=TapsyncSHP contributors
+AppPublisherURL=https://github.com/shpghc123-maker/TapsyncSHP
+AppSupportURL=https://github.com/shpghc123-maker/TapsyncSHP/issues
+DefaultDirName={localappdata}\Programs\TapsyncSHP
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=dist
-OutputBaseFilename=TapsyncHP-{#AppVersion}-Setup
+OutputBaseFilename=TapsyncSHP-{#AppVersion}-Setup
 SetupIconFile=assets\icon.ico
-UninstallDisplayIcon={app}\TapsyncHP.exe
+UninstallDisplayIcon={app}\TapsyncSHP.exe
 LicenseFile=LICENSE
 Compression=lzma2
 SolidCompression=yes
@@ -43,15 +43,16 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "startup"; Description: "Iniciar TapsyncHP con Windows / Start with Windows"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "startup"; Description: "Iniciar TapsyncSHP con Windows / Start with Windows"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\TapsyncHP"; Filename: "{app}\TapsyncHP.exe"
-Name: "{autodesktop}\TapsyncHP"; Filename: "{app}\TapsyncHP.exe"; Tasks: desktopicon
-Name: "{userstartup}\TapsyncHP"; Filename: "{app}\TapsyncHP.exe"; Tasks: startup
+Name: "{autoprograms}\TapsyncSHP"; Filename: "{app}\TapsyncSHP.exe"
+Name: "{autodesktop}\TapsyncSHP"; Filename: "{app}\TapsyncSHP.exe"; Tasks: desktopicon
+Name: "{userstartup}\TapsyncSHP"; Filename: "{app}\TapsyncSHP.exe"; Tasks: startup
 
 [Run]
-Filename: "{app}\TapsyncHP.exe"; Description: "{cm:LaunchProgram,TapsyncHP}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\TapsyncSHP.exe"; Description: "{cm:LaunchProgram,TapsyncSHP}"; Flags: nowait postinstall skipifsilent
+Filename: "https://github.com/shpghc123-maker/TapsyncSHP#support-the-project"; Description: "Apoyar TapsyncSHP (donaciones) / Support TapsyncSHP"; Flags: shellexec postinstall skipifsilent unchecked nowait

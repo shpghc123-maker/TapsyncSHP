@@ -364,7 +364,7 @@ class ZoneMappingDialog(QDialog):
 
         self._monitor = MonitorPreviewWidget(total_segments)
         if callable(letterbox_fracs):
-            # Follow the crop in effect (auto detection changes it while TapsyncHP runs)
+            # Follow the crop in effect (auto detection changes it while TapsyncSHP runs)
             self._monitor.set_bars(letterbox_fracs())
             self._bars_timer = QTimer(self)
             self._bars_timer.timeout.connect(lambda: self._monitor.set_bars(letterbox_fracs()))

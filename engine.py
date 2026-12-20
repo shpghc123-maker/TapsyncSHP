@@ -687,13 +687,13 @@ class AmbilightController(QObject):
         self.thread = threading.Thread(
             target=self._worker,
             args=(config, self.stop_event, monitor_index, previous),
-            name="TapsyncHP-worker",
+            name="TapsyncSHP-worker",
             daemon=True
         )
         self.thread.start()
         self.started.emit()
-        self.status_message.emit("TapsyncHP started.", False)
-        log.info("TapsyncHP thread started")
+        self.status_message.emit("TapsyncSHP started.", False)
+        log.info("TapsyncSHP thread started")
 
     def stop(self, join=False):
         """Signal the worker to stop; join=True waits at most STOP_JOIN_TIMEOUT_S."""
@@ -702,10 +702,10 @@ class AmbilightController(QObject):
         if join and self.thread is not None:
             self.thread.join(STOP_JOIN_TIMEOUT_S)
             if self.thread.is_alive():
-                log.info("TapsyncHP worker still shutting down in the background")
+                log.info("TapsyncSHP worker still shutting down in the background")
         self.stopped.emit()
-        self.status_message.emit("TapsyncHP stopped.", False)
-        log.info("TapsyncHP stopped")
+        self.status_message.emit("TapsyncSHP stopped.", False)
+        log.info("TapsyncSHP stopped")
 
     def is_busy(self):
         """True while a worker thread (possibly still turning devices off) is alive."""
@@ -832,7 +832,7 @@ class AmbilightController(QObject):
             self.status_message.emit(msg, True)
             return
 
-        log.info("TapsyncHP running with devices:")
+        log.info("TapsyncSHP running with devices:")
         for d in config:
             log.info(" - %s (%s)", d.get("ip", ""), d.get("type", ""))
 
@@ -871,7 +871,7 @@ class AmbilightController(QObject):
                   tuple(t * tuning["spread"] for t in SPREAD_TAPS),
                   {"column_spatial": tuning["column_blend"], "column_overlap": tuning["column_overlap"],
                    "column_spread": tuple(t * tuning["column_spread"] for t in SPREAD_TAPS)}),
-            name="TapsyncHP-capture",
+            name="TapsyncSHP-capture",
             daemon=True,
         )
         capture_thread.start()
@@ -898,7 +898,7 @@ class AmbilightController(QObject):
                     sequence = [st[:3] for st in states]
                     effect = (
                         LightingEffect(
-                            name="TapsyncHP",
+                            name="TapsyncSHP",
                             type=LightingEffectType.Static,
                             is_custom=True,
                             enabled=True,
@@ -917,7 +917,7 @@ class AmbilightController(QObject):
                         effect = effect.with_id(f"{EFFECT_ID_PREFIX}{idx:012x}")
                     return lambda: dev.set_lighting_effect(effect)
                 effect = SegmentEffect(
-                    name="TapsyncHP",
+                    name="TapsyncSHP",
                     type=SEGMENT_EFFECT_NONE,
                     is_custom=True,
                     enabled=True,
@@ -1213,12 +1213,12 @@ class AmbilightController(QObject):
 
                 if all(now - t > ALL_DEVICES_LOST_S for t in last_ok):
                     msg = (
-                        "TapsyncHP lost control of all devices.\n\n"
+                        "TapsyncSHP lost control of all devices.\n\n"
                         "This usually means:\n"
                         "\u2022 The Tapo mobile app took over control\n"
                         "\u2022 Devices went offline or changed Wi-Fi\n"
                         "\u2022 The network changed (VPN / router reboot)\n\n"
-                        "You can reopen the control panel from the tray and start TapsyncHP again."
+                        "You can reopen the control panel from the tray and start TapsyncSHP again."
                     )
                     log.warning("Lost control of all devices (no successful send for %.0f s)", ALL_DEVICES_LOST_S)
                     self.status_message.emit(msg, True)
@@ -1429,7 +1429,7 @@ class AmbilightController(QObject):
             # Let the previous run finish turning devices off before taking them over
             previous.join(PREVIOUS_RUN_WAIT_S)
             if previous.is_alive():
-                log.warning("Previous TapsyncHP run still shutting down; starting anyway")
+                log.warning("Previous TapsyncSHP run still shutting down; starting anyway")
         tweaks = WindowsTweaks.from_tuning(load_tuning())
         try:
             if not stop_event.is_set():
