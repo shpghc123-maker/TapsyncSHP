@@ -239,7 +239,7 @@ git push origin v1.0.0
 
 TapsyncSHP is free and open source, made in spare time. If it makes your setup better and you want to give something back, any amount helps keep it updated for new Tapo models and firmware:
 
-- ☕ **Donate:** *donation link coming soon*
+- ☕ **Donate on Ko-fi:** [ko-fi.com/tapsyncshp](https://ko-fi.com/tapsyncshp) — any amount, one-off or monthly
 - ⭐ **Star the repo** — it helps other Tapo owners find it
 - 🐞 **Report bugs and share your setup** in [Issues](../../issues) (which model, how the strip is laid out)
 
