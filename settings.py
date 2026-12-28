@@ -230,7 +230,8 @@ def _read_config():
 
 
 def _replace_file(path, text):
-    """Write ``path`` in one step: it always holds the old or the new text, never a part."""
+    """Write ``path`` in one step: it always holds the old or the new text, never a part.
+    Only if another program keeps it open (Windows) is it overwritten in place instead."""
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
@@ -241,19 +242,22 @@ def _replace_file(path, text):
             os.replace(tmp, path)
             return
         except PermissionError:
-            if attempt == REPLACE_TRIES:
-                raise
-            time.sleep(REPLACE_WAIT_S)
+            if attempt < REPLACE_TRIES:
+                time.sleep(REPLACE_WAIT_S)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.remove(tmp)
 
 
 def _write_config(data):
     text = json.dumps(data, indent=4)   # before touching the files: it may fail
     with _config_lock:
-        _replace_file(CONFIG_FILE, text)
         try:
+            # First, so it is complete if writing the config itself is interrupted
             _replace_file(CONFIG_FILE + BACKUP_SUFFIX, text)
         except OSError as e:
             log.warning("Could not save the backup copy of %s: %s", CONFIG_FILE, e)
+        _replace_file(CONFIG_FILE, text)
 
 
 def _clean_devices(raw):

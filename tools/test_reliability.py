@@ -305,6 +305,24 @@ def test_config():
     finally:
         settings.os.replace = real
     check(busy[0] == 0 and settings.load_tuning()["dark_boost"] == 33.0, "a file in use for a moment is retried")
+
+    # ... or for as long as it likes (an editor, a sync program): saving must still work
+    def never(_src, _dst):
+        raise PermissionError(13, "in use")
+
+    path = use_config(data)
+    settings.os.replace = never
+    try:
+        settings.save_tuning_key("dark_boost", 44.0)
+        saved = settings.load_tuning()["dark_boost"] == 44.0
+    except PermissionError:
+        saved = False
+    finally:
+        settings.os.replace = real
+    check(saved and intact(), "a file that stays in use is saved all the same")
+    with open(path):     # the real thing: only Windows refuses to replace it
+        settings.save_tuning_key("dark_boost", 55.0)
+    check(settings.load_tuning()["dark_boost"] == 55.0 and intact(), "also with the file really open elsewhere")
     left = sorted(os.listdir(os.path.dirname(settings.CONFIG_FILE)))
     check(left == ["tapo_devices.json", "tapo_devices.json.bak"], f"no temporary files left behind ({left})")
 

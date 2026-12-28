@@ -370,8 +370,7 @@ def run_discovery_unit_checks():
 
 
 def saved_devices():
-    with open(settings.CONFIG_FILE) as f:
-        return json.load(f)["devices"]
+    return settings.load_config()[0]
 
 
 def run_moved_checks(controller, events):
