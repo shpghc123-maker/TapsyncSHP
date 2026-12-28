@@ -33,6 +33,7 @@ a = Analysis(
         'color',
         'engine',
         'gui',
+        'instance',
         'settings',
         'zones',
         'discovery',

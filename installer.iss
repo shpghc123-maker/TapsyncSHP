@@ -51,7 +51,8 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 [Icons]
 Name: "{autoprograms}\TapsyncSHP"; Filename: "{app}\TapsyncSHP.exe"
 Name: "{autodesktop}\TapsyncSHP"; Filename: "{app}\TapsyncSHP.exe"; Tasks: desktopicon
-Name: "{userstartup}\TapsyncSHP"; Filename: "{app}\TapsyncSHP.exe"; Tasks: startup
+; --startup: sync at once from the tray, without a window
+Name: "{userstartup}\TapsyncSHP"; Filename: "{app}\TapsyncSHP.exe"; Parameters: "--startup"; Tasks: startup
 
 [Run]
 Filename: "{app}\TapsyncSHP.exe"; Description: "{cm:LaunchProgram,TapsyncSHP}"; Flags: nowait postinstall skipifsilent

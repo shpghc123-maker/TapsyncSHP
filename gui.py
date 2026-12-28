@@ -43,6 +43,7 @@ from PyQt6.QtWidgets import (
 
 import capture
 import discovery
+import instance
 import letterbox
 from color import (
     COLOR_WEIGHTINGS,
@@ -1204,6 +1205,7 @@ class TrayIcon(QSystemTrayIcon):
 
     def open_window(self):
         self.window.showNormal()
+        self.window.raise_()
         self.window.activateWindow()
 
     def open_credentials(self):
@@ -1223,6 +1225,14 @@ class TrayIcon(QSystemTrayIcon):
 
         self.controller.start(config, monitor_index)
 
+    def start_with_windows(self):
+        """Sync what is saved, from the tray; the window only opens if something is missing."""
+        config, monitor_index = load_config()
+        if config and credentials_exist():
+            self.controller.start(config, monitor_index, patient=True)
+        else:
+            self.open_window()
+
     def stop_tapsyncshp(self):
         self.controller.stop()
 
@@ -1239,10 +1249,12 @@ class TrayIcon(QSystemTrayIcon):
 
 
 QUIT_MAX_WAIT_S = 6.0  # extra time Quit gives the worker to turn devices off
+STARTUP_FLAG = "--startup"  # the installer's "start with Windows" shortcut passes it
 
 
 def quit_after_shutdown(controller):
     """Stop the controller and quit once its worker is done (bounded), without freezing the GUI."""
+    QApplication.instance().setProperty("quitting", True)
     controller.stop(join=True)
     deadline = time.monotonic() + QUIT_MAX_WAIT_S
 
@@ -1281,16 +1293,33 @@ def load_app_icon():
 
 
 def main():
-    setup_logging()
     app = QApplication(sys.argv)
+    startup = STARTUP_FLAG in sys.argv[1:]
 
     app_icon = load_app_icon()
     if app_icon is not None:
         app.setWindowIcon(app_icon)
 
+    # Before opening the log: two copies must not write to the same file
+    only = instance.SingleInstance()
+    verdict = only.claim(show=not startup)
+    if verdict == instance.NO_ANSWER and not startup:
+        QMessageBox.warning(None, "TapsyncSHP", "TapsyncSHP ya está abierta pero no responde.\n\n"
+                            "Cerrala desde el Administrador de tareas y volvé a abrirla.")
+    if verdict != instance.FIRST:
+        sys.exit(0)
+
+    setup_logging()
+    # It lives in the tray: closing an error box while the window is hidden must not end it
+    app.setQuitOnLastWindowClosed(False)
+
     controller = AmbilightController()
     window = MainWindow(controller, app_icon)
-    _tray = TrayIcon(controller, window, app_icon)  # keep a reference while the app runs
+    tray = TrayIcon(controller, window, app_icon)
+    only.show_requested.connect(tray.open_window)
 
-    window.show()
+    if startup:
+        tray.start_with_windows()
+    else:
+        window.show()
     sys.exit(app.exec())

@@ -113,8 +113,9 @@ class Clock:
 class syncing:
     """A controller syncing the fake strip and bulb; stops it and restores the engine on exit."""
 
-    def __init__(self, offline=(), latency=0.02, lost_s=None, mode=None, config=None):
+    def __init__(self, offline=(), latency=0.02, lost_s=None, mode=None, config=None, patient=False):
         self.offline, self.latency, self.lost_s, self.mode = offline, latency, lost_s, mode
+        self.start_args = {"patient": True} if patient else {}
         self.config = [dict(d) for d in (config or fakes.CONFIG)]
 
     def __enter__(self):
@@ -137,7 +138,7 @@ class syncing:
         if self.mode:
             self.ctl.set_mode(self.mode)
         self.events = fakes.Events(self.ctl)
-        self.ctl.start(self.config, 0)
+        self.ctl.start(self.config, 0, **self.start_args)
         return self
 
     def __exit__(self, *_):

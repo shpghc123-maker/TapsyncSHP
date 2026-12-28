@@ -335,6 +335,7 @@ DXGI_RETRY_MAX_SECONDS = 60.0  # ... up to this interval
 ALL_DEVICES_LOST_S = 20.0    # every device without a successful send this long -> stop and warn
 DEVICE_LOST_S = 20.0         # one device without a successful send this long -> non-blocking notice
 DEVICE_RETRY_S = 2.0         # retry interval for a device that keeps failing
+PATIENT_RETRY_S = 5.0        # the same while waiting for the first light (start with Windows)
 SUSPEND_GAP_S = 5.0          # the supervisor (0.1 s steps) not running this long = PC suspended
 XMAS_POLL_S = 0.1            # pace at which the paused capture looks for a mode change
 DISCOVERY_TIMEOUT_S = 3      # LAN broadcast to find devices whose IP changed (by MAC)
@@ -687,7 +688,9 @@ class AmbilightController(QObject):
         with self._letterbox_lock:
             return self._applied_fracs
 
-    def start(self, config, monitor_index=0):
+    def start(self, config, monitor_index=0, patient=False):
+        """``patient`` (start with Windows): if no light answers yet, wait for the first one
+        as long as it takes instead of giving up with an error."""
         previous = None
         # Stop previous run if active
         if self.thread and self.thread.is_alive():
@@ -703,7 +706,7 @@ class AmbilightController(QObject):
         self.stop_event = threading.Event()
         self.thread = threading.Thread(
             target=self._worker,
-            args=(config, self.stop_event, monitor_index, previous),
+            args=(config, self.stop_event, monitor_index, previous, patient),
             name="TapsyncSHP-worker",
             daemon=True
         )
@@ -728,7 +731,7 @@ class AmbilightController(QObject):
         """True while a worker thread (possibly still turning devices off) is alive."""
         return self.thread is not None and self.thread.is_alive()
 
-    async def _run(self, config, stop_event, monitor_index=0):
+    async def _run(self, config, stop_event, monitor_index=0, patient=False):
         # Reload env in case it changed
         load_env_file()
         email, password = get_credentials()
@@ -789,49 +792,75 @@ class AmbilightController(QObject):
                     except OSError as e:
                         log.warning("Could not save the MAC of %s: %s", f.ip, e)
 
+        async def open_light(entry, ip):
+            """Connect one light and leave its handler in the entry."""
+            entry["dev"] = await asyncio.wait_for(
+                connect_device(client, entry["type"], ip), DEVICE_CONNECT_TIMEOUT_S)
+
+        async def find_and_open(entry):
+            """open_light at its saved IP or, failing that, at the one its MAC has now."""
+            ip, mac = entry["ip"], entry["mac"]
+            try:
+                if not ip:
+                    raise ConnectionError("no IP saved")
+                await open_light(entry, ip)
+            except Exception:
+                # The router may have given it a new IP: look it up by MAC
+                found = (await search_network()).get(mac) if mac else None
+                if not found or found.ip == ip:
+                    raise
+                await open_light(entry, found.ip)
+                moved(mac, ip, found.ip)
+                entry["ip"] = entry["config"]["ip"] = found.ip
+            if entry["mappings"]:
+                n_mapped = sum(m.get("end", 0) - m.get("start", 0) + 1 for m in entry["mappings"])
+                log.info("Connected: %s (%s, %d mapped segments)", entry["ip"], entry["type"], n_mapped)
+            else:
+                log.info("Connected: %s (%s, edge=%s)", entry["ip"], entry["type"], entry["edge"])
+
         # Connect each configured device
         for d in config:
             if stop_event.is_set():
                 break
-            ip = d.get("ip", "")
             typ = d.get("type", "Generic")
-            mappings = d.get("mappings", [])
-            mac = d.get("mac", "")
-            if not ip and not mac:
+            entry = {
+                "dev": None, "type": typ, "ip": d.get("ip", ""), "mac": d.get("mac", ""), "config": d,
+                "mappings": d.get("mappings", []), "total_segments": STRIP_SEGMENTS.get(typ, 0),
+                "edge": d.get("edge", "all"),
+            }
+            if not entry["ip"] and not entry["mac"]:
                 continue
-
-            dev = None
             try:
-                try:
-                    if not ip:
-                        raise ConnectionError("no IP saved")
-                    dev = await asyncio.wait_for(connect_device(client, typ, ip), DEVICE_CONNECT_TIMEOUT_S)
-                except Exception:
-                    # The router may have given it a new IP: look it up by MAC
-                    found = (await search_network()).get(mac) if mac else None
-                    if not found or found.ip == ip:
-                        raise
-                    dev = await asyncio.wait_for(connect_device(client, typ, found.ip), DEVICE_CONNECT_TIMEOUT_S)
-                    moved(mac, ip, found.ip)
-                    ip = d["ip"] = found.ip
-                bulb_edge = d.get("edge", "all")
-                if mappings:
-                    n_mapped = sum(m.get("end", 0) - m.get("start", 0) + 1 for m in mappings)
-                    log.info("Connected: %s (%s, %d mapped segments)", ip, typ, n_mapped)
-                else:
-                    log.info("Connected: %s (%s, edge=%s)", ip, typ, bulb_edge)
-
+                await find_and_open(entry)
             except Exception as e:
-                log.warning("Failed to connect %s (%s): %s", ip, typ, error_text(e))
+                log.warning("Failed to connect %s (%s): %s", entry["ip"], typ, error_text(e))
                 if is_login_error(e):
-                    rejected_ips.append(ip)
+                    rejected_ips.append(entry["ip"])
                     continue
             # Unreachable ones (off, Wi-Fi not ready yet...) stay in: their sender keeps trying
-            devices.append({
-                "dev": dev, "type": typ, "ip": ip, "mac": mac,
-                "mappings": mappings, "total_segments": STRIP_SEGMENTS.get(typ, 0),
-                "edge": d.get("edge", "all"),
-            })
+            devices.append(entry)
+
+        async def wait_for_first_light():
+            """Nobody is there yet (the PC has just started, or the lights are unplugged):
+            keep trying quietly, without capturing the screen for nobody."""
+            log.info("No light answers yet: waiting for the first one")
+            self.status_message.emit("Esperando a que respondan las luces…", False)
+            while devices and all(entry["dev"] is None for entry in devices):
+                if await asyncio.to_thread(stop_event.wait, PATIENT_RETRY_S):
+                    return
+                for entry in list(devices):
+                    try:
+                        await find_and_open(entry)
+                    except Exception as e:
+                        log.debug("Still no answer from %s: %s", entry["ip"], error_text(e))
+                        if is_login_error(e):
+                            rejected_ips.append(entry["ip"])
+                            devices.remove(entry)
+                    if stop_event.is_set():
+                        return
+
+        if patient and devices and all(entry["dev"] is None for entry in devices) and not stop_event.is_set():
+            await wait_for_first_light()
 
         if stop_event.is_set():
             await turn_off_devices(devices)
@@ -1050,9 +1079,7 @@ class AmbilightController(QObject):
                 if needs_reconnect:
                     # Full reconnect (new handshake + on), e.g. after the bulb lost power
                     try:
-                        entry["dev"] = await asyncio.wait_for(
-                            connect_device(client, entry["type"], ip), DEVICE_CONNECT_TIMEOUT_S
-                        )
+                        await open_light(entry, ip)
                         needs_reconnect = False
                         log.info("Reconnected: %s", ip)
                     except Exception as e:
@@ -1481,7 +1508,7 @@ class AmbilightController(QObject):
         close_capture()
         self.capture_message.emit("")
 
-    def _worker(self, config, stop_event, monitor_index=0, previous=None):
+    def _worker(self, config, stop_event, monitor_index=0, previous=None, patient=False):
         if previous is not None:
             # Let the previous run finish turning devices off before taking them over
             previous.join(PREVIOUS_RUN_WAIT_S)
@@ -1491,7 +1518,7 @@ class AmbilightController(QObject):
         try:
             if not stop_event.is_set():
                 tweaks.apply()
-                asyncio.run(self._run(config, stop_event, monitor_index))
+                asyncio.run(self._run(config, stop_event, monitor_index, patient))
         finally:
             tweaks.restore()
             if self.thread is threading.current_thread():  # a newer run owns the UI state otherwise
