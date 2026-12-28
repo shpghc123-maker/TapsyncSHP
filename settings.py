@@ -37,7 +37,7 @@ from music import (
 )
 from xmas import DEFAULT_SCENE, normalize_scene
 
-APP_VERSION = "6.0"
+APP_VERSION = "7.0"
 PROJECT_URL = "https://github.com/shpghc123-maker/TapsyncSHP"
 # The donation links live on the project page, so they can change without a new exe.
 SUPPORT_URL = PROJECT_URL + "#support-the-project"

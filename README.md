@@ -186,7 +186,7 @@ $env:TAPSYNCSHP_DEBUG = "1"; python TapsyncSHP.py
 ```powershell
 pip install -r requirements.txt ruff
 .\build.ps1               # lint + every check + exe; stops if anything fails
-.\build.ps1 -Installer    # also the installer (needs Inno Setup 6)
+.\build.ps1 -Installer    # also the installer (needs Inno Setup 6) and the portable zip
 ```
 
 Output: `dist/TapsyncSHP/TapsyncSHP.exe` with its dependencies in `dist/TapsyncSHP/_internal/`.
@@ -225,6 +225,8 @@ Every push runs the lint and the checks on GitHub Actions. Pushing a version tag
 git tag v1.0.0
 git push origin v1.0.0
 ```
+
+The tag must match `APP_VERSION` in `settings.py`. Running the workflow by hand (*Actions → Build & Release → Run workflow*) builds the same files into a **draft** release, without publishing anything.
 
 ## Tech Stack
 

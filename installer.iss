@@ -1,7 +1,7 @@
 ; Inno Setup script for TapsyncSHP (https://jrsoftware.org/isinfo.php)
 ;
 ;   build.ps1 -Installer      builds the exe, then this installer
-;   ISCC.exe /DAppVersion=6.0 /DSourceDir=dist\TapsyncSHP installer.iss
+;   ISCC.exe /DAppVersion=7.0 /DSourceDir=dist\TapsyncSHP installer.iss
 ;
 ; Per-user install (no admin rights) into %LOCALAPPDATA%\Programs\TapsyncSHP, so
 ; the app can keep writing tapo_devices.json / .env / logs next to the exe, and

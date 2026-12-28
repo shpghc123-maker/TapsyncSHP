@@ -3,6 +3,7 @@
 #
 #   .\build.ps1                     # dist\TapsyncSHP\TapsyncSHP.exe
 #   .\build.ps1 -Installer          # + dist\TapsyncSHP-<version>-Setup.exe (needs Inno Setup 6)
+#                                   #   and dist\TapsyncSHP-<version>-portable.zip
 #   .\build.ps1 -SkipTests          # only when you know what you are doing
 param(
     [string]$DistPath = "dist",
@@ -37,5 +38,7 @@ if ($Installer) {
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { Write-Host "Inno Setup 6 not found (https://jrsoftware.org/isdl.php)" -ForegroundColor Red; exit 1 }
     Invoke-Step "Installer" { & $iscc "/DAppVersion=$version" "/DSourceDir=$DistPath\TapsyncSHP" installer.iss }
+    Write-Host "== Portable zip" -ForegroundColor Cyan
+    Compress-Archive -Path "$DistPath\TapsyncSHP\*" -DestinationPath "$DistPath\TapsyncSHP-$version-portable.zip" -Force -ErrorAction Stop
 }
 Write-Host "Build OK" -ForegroundColor Green

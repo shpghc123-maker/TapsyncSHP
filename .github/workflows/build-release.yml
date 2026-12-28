@@ -1,12 +1,14 @@
 name: Build & Release
 
 # Every push / pull request: lint + checks. A "v*" tag also builds the exe and
-# the installer and attaches both to a GitHub Release.
+# the installer and attaches both to a GitHub Release. Run by hand it builds the
+# same files into a draft release, which only the repository's owners can see.
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,8 +16,20 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      BUILD: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Read version
+        if: env.BUILD == 'true'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path settings.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") {
+            Write-Error "Tag $env:GITHUB_REF_NAME does not match APP_VERSION $version"; exit 1
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -33,22 +47,24 @@ jobs:
         run: python tools/run_tests.py
 
       - name: Build exe
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.BUILD == 'true'
         run: pyinstaller --clean --noconfirm TapsyncSHP.spec
 
       - name: Build installer
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.BUILD == 'true'
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          $version = "${{ github.ref_name }}".TrimStart("v")
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DSourceDir=dist\TapsyncSHP" installer.iss
-          Compress-Archive -Path dist/TapsyncSHP/* -DestinationPath "dist/TapsyncSHP-$version-portable.zip"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${env:VERSION}" "/DSourceDir=dist\TapsyncSHP" installer.iss
+          Compress-Archive -Path dist/TapsyncSHP/* -DestinationPath "dist/TapsyncSHP-${env:VERSION}-portable.zip"
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.BUILD == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          draft: ${{ github.event_name == 'workflow_dispatch' }}
           files: |
             dist/TapsyncSHP-*-Setup.exe
             dist/TapsyncSHP-*-portable.zip
