@@ -10,10 +10,12 @@ maximum brightness, what happens to the lights on Stop, natural whites on bulbs,
 signal / overheating line, and that the window is entirely in Spanish.
 """
 
+import ast
 import contextlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -37,6 +39,7 @@ import engine  # noqa: E402
 import gui  # noqa: E402
 import lights  # noqa: E402
 import settings  # noqa: E402
+import zones  # noqa: E402
 
 NET, STRIP, BULB = fakes.NET, fakes.STRIP, fakes.BULB
 check, failures = rel.check, rel.failures
@@ -490,7 +493,82 @@ def test_window():
         rel.use_config({"devices": fakes.CONFIG})
 
 
-GROUPS = {"instance": test_instance, "startup": test_startup, "ceiling": test_ceiling, "stop": test_stop,
+ENGLISH = re.compile(r"\b(the|and|your|with|this|not|off|start|stop|stopped|running|save|saved|cancel|delete|clear|"
+                     r"display|black|bars|capture|smoothing|device|devices|find|search|credentials|quit|support|"
+                     r"status|ready|left|right|top|bottom|map|zones|strip|custom|please|check|missing|yes)\b", re.IGNORECASE)
+
+
+def visible_texts(root):
+    """Every text a person can read in a window: labels, buttons, lists, menus and tooltips."""
+    for w in (root, *root.findChildren(gui.QWidget)):
+        for get in ("windowTitle", "text", "toolTip", "placeholderText", "title"):
+            if hasattr(w, get):
+                yield getattr(w, get)()
+        if isinstance(w, gui.QComboBox):
+            yield from (w.itemText(i) for i in range(w.count()))
+        if isinstance(w, gui.QMenu):
+            yield from (a.text() for a in w.actions())
+
+
+def message_texts(path):
+    """The fixed texts of a module's messages (status_message, message boxes, msg = ...)."""
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            on_box = getattr(node.func.value, "id", "") == "QMessageBox"
+            on_signal = getattr(node.func.value, "attr", "") in ("status_message", "capture_message", "health_message")
+            if not (on_box or on_signal):
+                continue
+            parts = node.args
+        elif isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if [getattr(t, "id", "") for t in targets] != ["msg"]:
+                continue
+            parts = [node.value]
+        else:
+            continue
+        for part in parts:
+            for sub in ast.walk(part):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    yield sub.value
+
+
+def test_spanish():
+    print("everything a person reads is in Spanish:")
+    app = gui.QApplication.instance()
+    win = gui.MainWindow(engine.AmbilightController(), None)
+    tray = gui.TrayIcon(win.controller, win, gui.load_app_icon())
+    zones_dialog = zones.ZoneMappingDialog("127.0.0.1", "L930", fakes.CONFIG[0]["mappings"], 50, win)
+    try:
+        for name, w in (("window", win), ("tray menu", tray._menu), ("bars dialog", gui.LetterboxDialog(parent=win)),
+                        ("account dialog", gui.CredentialsDialog(win)), ("zones dialog", zones_dialog)):
+            texts = {t for t in visible_texts(w) if t}
+            bad = sorted(t for t in texts if ENGLISH.search(t))
+            check(len(texts) > 3 and not bad, f"{name} ({len(texts)} texts) {bad or ''}")
+        for name in ("engine.py", "gui.py", "zones.py"):
+            texts = set(message_texts(os.path.join(ROOT, name)))
+            bad = sorted(t for t in texts if ENGLISH.search(t))
+            check(len(texts) > 5 and not bad, f"messages of {name} ({len(texts)} texts) {bad or ''}")
+        gui.translate_qt(app)
+        box = gui.QMessageBox(gui.QMessageBox.Icon.Question, "x", "x",
+                              gui.QMessageBox.StandardButton.Yes | gui.QMessageBox.StandardButton.No)
+        yes = box.button(gui.QMessageBox.StandardButton.Yes).text().replace("&", "")
+        check(yes == "Sí", f"the buttons of the questions too ({yes})")
+
+        # The device answers on another thread: its news must reach the dialog
+        done = []
+        zones_dialog._all_off = lambda: done.append(1)
+        threading.Thread(target=lambda: zones_dialog._connected.emit("¡Conectada!", True)).start()
+        fakes.wait_until(lambda: app.processEvents() or done, 2)
+        check(done and zones_dialog._status.text() == "¡Conectada!", "the zones dialog says when the strip is connected")
+    finally:
+        tray.hide()
+        zones_dialog.reject()
+        win.close()
+
+
+GROUPS = {"spanish": test_spanish, "instance": test_instance, "startup": test_startup, "ceiling": test_ceiling, "stop": test_stop,
           "whites": test_whites, "health": test_health, "window": test_window}
 
 

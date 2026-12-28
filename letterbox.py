@@ -148,30 +148,30 @@ def _ratio_text(fracs, screen_size):
 
 
 def describe(fracs, mode=MODE_OFF, screen_size=None, detecting=True):
-    """Short status text for the crop in effect, e.g. "Letterbox: 12.8 % ↕".
+    """Short status text for the crop in effect, e.g. "Barras negras: 12.8 % ↕".
 
     In auto mode the text is marked "(auto)" and includes the detected content
     aspect ratio when ``screen_size`` (w, h) is given; ``detecting=False`` (app
     not running) shows that detection only happens while capturing."""
     auto = mode == MODE_AUTO
     if auto and not detecting:
-        return "Black bars: Auto (detects while running)"
+        return "Barras negras: automático (detecta al sincronizar)"
     tag = " (auto)" if auto else ""
     top, bottom, left, right = fracs
     vert = top > 0 or bottom > 0
     horiz = left > 0 or right > 0
     if not vert and not horiz:
-        return "Black bars (auto): 0 %" if auto else "Black bars: Off"
+        return "Barras negras (auto): 0 %" if auto else "Barras negras: no se recortan"
 
     def pct(v):
         return f"{v * 100:.1f} %"
 
     ratio = _ratio_text(fracs, screen_size) if auto else ""
     if vert and not horiz and abs(top - bottom) < 0.0005:
-        return f"Letterbox{tag}: {pct(top)} ↕{ratio}"
+        return f"Barras negras{tag}: {pct(top)} ↕{ratio}"
     if horiz and not vert and abs(left - right) < 0.0005:
-        return f"Pillarbox{tag}: {pct(left)} ↔{ratio}"
-    return f"Crop{tag}: ↑{pct(top)} ↓{pct(bottom)} ←{pct(left)} →{pct(right)}{ratio}"
+        return f"Barras negras{tag}: {pct(left)} ↔{ratio}"
+    return f"Recorte{tag}: ↑{pct(top)} ↓{pct(bottom)} ←{pct(left)} →{pct(right)}{ratio}"
 
 
 # -----------------------------

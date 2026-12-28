@@ -330,18 +330,18 @@ def run_outage_checks(controller, events):
     t_down = time.monotonic()
     NET.offline.add(BULB)
     strip_before = NET.sends.get(STRIP, 0)
-    ok = wait_until(lambda: events.find(f"Device {BULB} not responding", t_down), engine.DEVICE_LOST_S + 3)
+    ok = wait_until(lambda: events.find(f"La luz {BULB} no responde", t_down), engine.DEVICE_LOST_S + 3)
     t_warn = time.monotonic() - t_down
     check(ok, f"'not responding' notice after {t_warn:.1f} s")
-    hits = events.find(f"Device {BULB} not responding", t_down)
+    hits = events.find(f"La luz {BULB} no responde", t_down)
     check(bool(hits) and not hits[0][2], "notice is non-blocking (not an error)")
     connects_before = NET.connects.get(BULB, 0)
     time.sleep(3 * engine.DEVICE_RETRY_S + 0.5)
     retries = NET.connects.get(BULB, 0) - connects_before
     check(2 <= retries <= 4, f"reconnect attempts every {engine.DEVICE_RETRY_S} s ({retries} in {3 * engine.DEVICE_RETRY_S:.0f} s)")
     check(NET.sends.get(STRIP, 0) >= strip_before + 2, "the other device keeps being updated (keep-alive at least)")
-    check(not events.find(f"Device {STRIP} not responding", t_down), "no notice for the healthy device")
-    check(len(events.find(f"Device {BULB} not responding", t_down)) == 1, "notice shown once")
+    check(not events.find(f"La luz {STRIP} no responde", t_down), "no notice for the healthy device")
+    check(len(events.find(f"La luz {BULB} no responde", t_down)) == 1, "notice shown once")
     check(controller.is_busy() and not events.find("lost control", t_down), "sync keeps running")
 
     t_up = time.monotonic()
@@ -349,7 +349,7 @@ def run_outage_checks(controller, events):
     bulb_before = NET.sends.get(BULB, 0)
     ok = wait_until(lambda: NET.sends.get(BULB, 0) > bulb_before, engine.DEVICE_RETRY_S + 2)
     check(ok, f"bulb reconnects by itself ({time.monotonic() - t_up:.1f} s)")
-    check(wait_until(lambda: events.find(f"Device {BULB} reconnected", t_up), 1.0), "reconnected notice")
+    check(wait_until(lambda: events.find(f"La luz {BULB} volvió a responder", t_up), 1.0), "reconnected notice")
     controller.stop(join=True)
     wait_idle(controller)
 
@@ -394,7 +394,7 @@ def run_moved_checks(controller, events):
     check(wait_until(lambda: NET.sends.get(new_ip, 0) > 0, 8), "connects at the new IP at start")
     check(saved_devices()[0]["ip"] == new_ip and saved_devices()[0]["mac"] == mac, "new IP saved, MAC kept")
     check((mac, new_ip) in moved, "UI told about the new IP")
-    check(bool(events.find(f"new IP {new_ip}", t0)), "status message names the new IP")
+    check(bool(events.find(f"ahora está en la IP {new_ip}", t0)), "status message names the new IP")
 
     # While running: it moves again
     t1 = time.monotonic()
@@ -430,9 +430,9 @@ def run_all_lost_checks(controller, events, session_only):
     t_down = time.monotonic()
     target = NET.session_err if session_only else NET.offline
     target.update({STRIP, BULB})
-    ok = wait_until(lambda: events.find("TapsyncSHP lost control of all devices", t_down), engine.ALL_DEVICES_LOST_S + 3)
+    ok = wait_until(lambda: events.find("TapsyncSHP perdió el control de todas las luces", t_down), engine.ALL_DEVICES_LOST_S + 3)
     check(ok, f"lost-control error after {time.monotonic() - t_down:.1f} s")
-    hits = events.find("TapsyncSHP lost control of all devices", t_down)
+    hits = events.find("TapsyncSHP perdió el control de todas las luces", t_down)
     check(bool(hits) and hits[0][2], "lost-control message is an error popup")
     if session_only:
         check(NET.refreshes.get(STRIP, 0) > 0, "refresh_session was called (and did not count as success)")

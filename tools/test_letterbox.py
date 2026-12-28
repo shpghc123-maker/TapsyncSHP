@@ -161,7 +161,7 @@ def run_tracker_timeline():
           f"2.39:1 trailer: snapped exactly to preset {fmt(tr.crop_frac)}")
     label = letterbox.describe(letterbox.crop_fracs(letterbox.crop_px(tr.crop_frac, w, h), w, h),
                                letterbox.MODE_AUTO, (w, h))
-    check(label.startswith("Letterbox (auto): 12.8 %") and "2.39:1" in label, f"label: {label!r}")
+    check(label.startswith("Barras negras (auto): 12.8 %") and "2.39:1" in label, f"label: {label!r}")
 
     before = tr.crop_frac
     changes = play("movie_subs", 3.0)

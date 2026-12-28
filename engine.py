@@ -726,7 +726,7 @@ class AmbilightController(QObject):
                 previous = self.thread
 
         if not config:
-            self.status_message.emit("No devices configured. Add at least one device.", True)
+            self.status_message.emit("No hay luces cargadas. Agregá al menos una.", True)
             return
 
         self.stop_event = threading.Event()
@@ -738,7 +738,7 @@ class AmbilightController(QObject):
         )
         self.thread.start()
         self.started.emit()
-        self.status_message.emit("TapsyncSHP started.", False)
+        self.status_message.emit("TapsyncSHP iniciada.", False)
         log.info("TapsyncSHP thread started")
 
     def stop(self, join=False):
@@ -750,7 +750,7 @@ class AmbilightController(QObject):
             if self.thread.is_alive():
                 log.info("TapsyncSHP worker still shutting down in the background")
         self.stopped.emit()
-        self.status_message.emit("TapsyncSHP stopped.", False)
+        self.status_message.emit("TapsyncSHP detenida.", False)
         log.info("TapsyncSHP stopped")
 
     def is_busy(self):
@@ -762,14 +762,14 @@ class AmbilightController(QObject):
         load_env_file()
         email, password = get_credentials()
         if not email or not password:
-            msg = "Missing Tapo credentials. Open “Credentials” and add your Tapo account."
+            msg = "Falta tu cuenta Tapo. Abrí «Cuenta Tapo» y cargá el correo y la contraseña."
             self.status_message.emit(msg, True)
             return
 
         try:
             client = ApiClient(email, password)
         except Exception as e:
-            msg = f"Failed to create Tapo client. Check email/password in Credentials.\nDetails: {e}"
+            msg = f"No se pudo usar tu cuenta Tapo. Revisá el correo y la contraseña en «Cuenta Tapo».\nDetalle: {e}"
             self.status_message.emit(msg, True)
             return
 
@@ -796,7 +796,7 @@ class AmbilightController(QObject):
             except OSError as e:
                 log.warning("Could not save the new IP of %s: %s", mac, e)
             self.device_moved.emit(mac, new_ip)
-            self.status_message.emit(f"Device found at its new IP {new_ip} (was {old_ip}).", False)
+            self.status_message.emit(f"La luz ahora está en la IP {new_ip} (antes {old_ip}).", False)
 
         async def learn_macs():
             """Devices saved without a MAC learn it once (in the background), so they can be
@@ -919,11 +919,11 @@ class AmbilightController(QObject):
             return
 
         def none_connected(ips):
-            msg = "No devices connected. Check IPs, models, Wi-Fi, and that the devices are online."
+            msg = "No se conectó ninguna luz. Revisá que estén encendidas, su IP, su modelo y el Wi-Fi."
             if rejected_ips:
-                msg += "\nAlso check the email and password in Credentials: the login was rejected."
+                msg += "\nRevisá también el correo y la contraseña en «Cuenta Tapo»: fueron rechazados."
             if ips:
-                msg += "\n\nFailed IPs:\n" + "\n".join(f" - {ip}" for ip in ips)
+                msg += "\n\nNo respondieron:\n" + "\n".join(f" - {ip}" for ip in ips)
             self.status_message.emit(msg, True)
 
         if not devices:
@@ -932,14 +932,14 @@ class AmbilightController(QObject):
 
         if rejected_ips:
             msg = (
-                "Some devices rejected the login:\n"
+                "Algunas luces rechazaron tu cuenta:\n"
                 + "\n".join(f" - {ip}" for ip in rejected_ips)
-                + "\n\nCheck the email and password in Credentials."
+                + "\n\nRevisá el correo y la contraseña en «Cuenta Tapo»."
             )
             self.status_message.emit(msg, True)
         missing = [entry["ip"] or entry["mac"] for entry in devices if entry["dev"] is None]
         if missing:
-            self.status_message.emit(f"Not reachable yet, retrying: {', '.join(missing)}", False)
+            self.status_message.emit(f"Todavía no responden, se sigue probando: {', '.join(missing)}", False)
 
         log.info("TapsyncSHP running with devices:")
         for d in config:
@@ -1363,12 +1363,12 @@ class AmbilightController(QObject):
                         none_connected([entry["ip"] or entry["mac"] for entry in devices] + rejected_ips)
                         break
                     msg = (
-                        "TapsyncSHP lost control of all devices.\n\n"
-                        "This usually means:\n"
-                        "\u2022 The Tapo mobile app took over control\n"
-                        "\u2022 Devices went offline or changed Wi-Fi\n"
-                        "\u2022 The network changed (VPN / router reboot)\n\n"
-                        "You can reopen the control panel from the tray and start TapsyncSHP again."
+                        "TapsyncSHP perdió el control de todas las luces.\n\n"
+                        "Suele pasar porque:\n"
+                        "\u2022 La app Tapo del celular tomó el control\n"
+                        "\u2022 Las luces se desconectaron o cambiaron de Wi-Fi\n"
+                        "\u2022 Cambió la red (VPN o reinicio del router)\n\n"
+                        "Podés volver a iniciar desde el ícono junto al reloj."
                     )
                     log.warning("Lost control of all devices (no successful send for %.0f s)", ALL_DEVICES_LOST_S)
                     self.status_message.emit(msg, True)
@@ -1379,11 +1379,11 @@ class AmbilightController(QObject):
                     if down and not warned[idx]:
                         warned[idx] = True
                         log.warning("Device %s not responding for %.0f s; retrying", entry["ip"], DEVICE_LOST_S)
-                        self.status_message.emit(f"Device {entry['ip']} not responding; retrying\u2026", False)
+                        self.status_message.emit(f"La luz {entry['ip']} no responde; se sigue probando\u2026", False)
                     elif warned[idx] and not down:
                         warned[idx] = False
                         log.info("Device %s is responding again", entry["ip"])
-                        self.status_message.emit(f"Device {entry['ip']} reconnected.", False)
+                        self.status_message.emit(f"La luz {entry['ip']} volvió a responder.", False)
 
                 for t in tasks:
                     if t in crashed or not t.done() or t.cancelled() or t.exception() is None:
@@ -1445,16 +1445,16 @@ class AmbilightController(QObject):
             reported = key
             if c.name == capture.CAPTURE_DXGI:
                 log.info("[capture] using DXGI (%s)", c.output_info)
-                self.capture_message.emit("DXGI capture, HDR" if getattr(c, "hdr", False) else "DXGI capture")
+                self.capture_message.emit("captura DXGI, HDR" if getattr(c, "hdr", False) else "captura DXGI")
             elif reason is not None:
                 log.info("[capture] using GDI, DXGI failed: %s", reason)
                 if not fallback_notified:  # once per run (lock screen etc. can repeat it)
                     fallback_notified = True
-                    self.status_message.emit("Using GDI capture (DXGI not available)", False)
-                self.capture_message.emit("GDI capture, DXGI not available")
+                    self.status_message.emit("Se usa la captura GDI (DXGI no está disponible)", False)
+                self.capture_message.emit("captura GDI, DXGI no disponible")
             else:
                 log.info("[capture] using GDI")
-                self.capture_message.emit("GDI capture")
+                self.capture_message.emit("captura GDI")
 
         def close_capture():
             nonlocal cap, last_img

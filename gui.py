@@ -9,7 +9,7 @@ import threading
 import time
 
 import mss
-from PyQt6.QtCore import QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QLibraryInfo, QRectF, Qt, QTimer, QTranslator, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QActionGroup,
     QBrush,
@@ -104,7 +104,7 @@ from zones import ZoneMappingDialog
 class CredentialsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Tapo Credentials")
+        self.setWindowTitle("Cuenta Tapo")
         self.setMinimumWidth(360)
 
         email, password = get_credentials()
@@ -113,23 +113,23 @@ class CredentialsDialog(QDialog):
         form = QFormLayout()
 
         self.email_edit = QLineEdit()
-        self.email_edit.setPlaceholderText("your-tapo-email@example.com")
+        self.email_edit.setPlaceholderText("tu-correo-de-tapo@ejemplo.com")
         self.email_edit.setText(email)
 
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_edit.setPlaceholderText("Tapo password")
+        self.password_edit.setPlaceholderText("Contraseña de Tapo")
         if password:
             self.password_edit.setText(password)
 
-        form.addRow("Tapo Email:", self.email_edit)
-        form.addRow("Tapo Password:", self.password_edit)
+        form.addRow("Correo de Tapo:", self.email_edit)
+        form.addRow("Contraseña:", self.password_edit)
 
         layout.addLayout(form)
 
         buttons = QHBoxLayout()
-        save_btn = QPushButton("Save")
-        cancel_btn = QPushButton("Cancel")
+        save_btn = QPushButton("Guardar")
+        cancel_btn = QPushButton("Cancelar")
 
         save_btn.clicked.connect(self.save_credentials)
         cancel_btn.clicked.connect(self.reject)
@@ -145,11 +145,11 @@ class CredentialsDialog(QDialog):
         password = self.password_edit.text().strip()
 
         if not email or not password:
-            QMessageBox.warning(self, "Missing data", "Please enter both email and password.")
+            QMessageBox.warning(self, "Faltan datos", "Completá el correo y la contraseña.")
             return
 
         write_env_file(email, password)
-        QMessageBox.information(self, "Saved", ".env updated with Tapo credentials.")
+        QMessageBox.information(self, "Guardado", "La cuenta Tapo quedó guardada en esta PC (archivo .env).")
         self.accept()
 
 
@@ -173,25 +173,25 @@ def ensure_credentials(parent=None):
 
 # (label, mode) shown in the main-window combo and the tray "Black bars" submenu
 LETTERBOX_OPTIONS = [
-    ("Off", letterbox.MODE_OFF),
+    ("No recortar", letterbox.MODE_OFF),
     ("1.85:1", letterbox.preset_mode("1.85:1")),
     ("2.00:1", letterbox.preset_mode("2.00:1")),
     ("2.35:1", letterbox.preset_mode("2.35:1")),
     ("2.39:1 / 2.40:1", letterbox.preset_mode("2.39:1")),
-    ("4:3 (pillarbox)", letterbox.preset_mode("4:3")),
-    ("Custom…", letterbox.MODE_CUSTOM),
-    ("Auto", letterbox.MODE_AUTO),
+    ("4:3 (barras a los lados)", letterbox.preset_mode("4:3")),
+    ("A medida…", letterbox.MODE_CUSTOM),
+    ("Automático", letterbox.MODE_AUTO),
 ]
 LETTERBOX_MODES = [mode for _, mode in LETTERBOX_OPTIONS]
 
 CAPTURE_OPTIONS = [
-    ("Auto (DXGI, GDI fallback)", capture.CAPTURE_AUTO),
+    ("Automática (DXGI y, si no, GDI)", capture.CAPTURE_AUTO),
     ("DXGI (GPU)", capture.CAPTURE_DXGI),
     ("GDI (compatible)", capture.CAPTURE_GDI),
 ]
 CAPTURE_MODES = [mode for _, mode in CAPTURE_OPTIONS]
 
-SMOOTHING_OPTIONS = [("Off", "off"), ("Low", "low"), ("Medium", "medium"), ("High", "high")]
+SMOOTHING_OPTIONS = [("Nada", "off"), ("Bajo", "low"), ("Medio", "medium"), ("Alto", "high")]
 SMOOTHING_MODES = [mode for _, mode in SMOOTHING_OPTIONS]
 assert set(SMOOTHING_MODES) == set(SMOOTHING_LEVELS)
 
@@ -217,16 +217,19 @@ ON_STOP_KEYS = [key for _, key in ON_STOP_OPTIONS]
 assert set(ON_STOP_KEYS) == set(ON_STOP_CHOICES)
 
 
+SIDE_LABELS = {"top": "Arriba", "bottom": "Abajo", "left": "Izquierda", "right": "Derecha"}
+
+
 class LetterboxDialog(QDialog):
     """Custom black-bar crop: four percentages of the captured screen."""
 
     def __init__(self, fracs=(0.0, 0.0, 0.0, 0.0), parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Custom black bars")
+        self.setWindowTitle("Barras negras a medida")
         self.setMinimumWidth(300)
 
         layout = QVBoxLayout()
-        hint = QLabel("Black bar size as % of the screen. Borders are sampled inside the remaining area.")
+        hint = QLabel("Tamaño de cada barra negra, en % de la pantalla. Los bordes se toman dentro del área que queda.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
@@ -240,13 +243,13 @@ class LetterboxDialog(QDialog):
             spin.setSuffix(" %")
             spin.setValue(round(frac * 100, 1))
             self._spins[side] = spin
-            form.addRow(f"{side.capitalize()}:", spin)
+            form.addRow(f"{SIDE_LABELS[side]}:", spin)
         layout.addLayout(form)
 
         buttons = QHBoxLayout()
-        ok_btn = QPushButton("OK")
+        ok_btn = QPushButton("Aceptar")
         ok_btn.clicked.connect(self._on_ok)
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton("Cancelar")
         cancel_btn.clicked.connect(self.reject)
         buttons.addWidget(ok_btn)
         buttons.addWidget(cancel_btn)
@@ -258,9 +261,9 @@ class LetterboxDialog(QDialog):
         max_pair = (1 - letterbox.MIN_ACTIVE_FRAC) * 100
         if v["top"] + v["bottom"] > max_pair or v["left"] + v["right"] > max_pair:
             QMessageBox.warning(
-                self, "Black bars",
-                f"Top + Bottom and Left + Right must each be at most {max_pair:.0f} % "
-                f"(at least {letterbox.MIN_ACTIVE_FRAC * 100:.0f} % of the screen must remain).",
+                self, "Barras negras",
+                f"Arriba + Abajo e Izquierda + Derecha pueden sumar como mucho {max_pair:.0f} % "
+                f"(tiene que quedar al menos el {letterbox.MIN_ACTIVE_FRAC * 100:.0f} % de la pantalla).",
             )
             return
         self.accept()
@@ -291,14 +294,14 @@ class DeviceRow(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.ip_box = QLineEdit()
-        self.ip_box.setPlaceholderText("Device IP")
+        self.ip_box.setPlaceholderText("IP de la luz")
         self.ip_box.setText(ip)
         self.ip_box.textEdited.connect(self._ip_typed)
         self._update_ip_tooltip()
 
-        self.find_btn = QPushButton("Find")
-        self.find_btn.setToolTip("Search the network for Tapo lights and pick one "
-                                 "(it is then followed by its MAC address if its IP changes)")
+        self.find_btn = QPushButton("Buscar")
+        self.find_btn.setToolTip("Buscar luces Tapo en la red y elegir una "
+                                 "(después se la sigue por su dirección MAC aunque le cambie la IP)")
         self.find_btn.clicked.connect(self._search)
 
         self.type_box = QComboBox()
@@ -308,17 +311,19 @@ class DeviceRow(QWidget):
         else:
             self.type_box.setCurrentText("Generic")
 
-        self.map_btn = QPushButton("Map Zones")
-        self.map_btn.setToolTip("Map strip segments to screen edges")
+        self.map_btn = QPushButton("Mapear zonas")
+        self.map_btn.setToolTip("Elegir qué parte de la pantalla sigue cada tramo de la tira")
         self.map_btn.clicked.connect(self._open_mapping_dialog)
 
         self.edge_box = QComboBox()
-        self.edge_box.addItems(["All", "Bottom", "Top", "Left", "Right"])
+        self.edge_box.addItems(["Toda", "Abajo", "Arriba", "Izquierda", "Derecha"])
         edge_idx = {"all": 0, "bottom": 1, "top": 2, "left": 3, "right": 4}.get(edge, 0)
         self.edge_box.setCurrentIndex(edge_idx)
-        self.edge_box.setToolTip("Screen edge this bulb samples color from")
+        self.edge_box.setToolTip("Borde de la pantalla del que esta lámpara toma el color")
 
         self.delete_btn = QPushButton("✕")
+        self.delete_btn.setStyleSheet("padding: 8px 0;")
+        self.delete_btn.setToolTip("Quitar esta luz de la lista")
         self.delete_btn.setFixedWidth(32)
 
         layout.addWidget(self.ip_box)
@@ -333,8 +338,8 @@ class DeviceRow(QWidget):
         self._update_controls()
 
     def _update_ip_tooltip(self):
-        self.ip_box.setToolTip(f"MAC {self.mac}: the IP is updated by itself if the router changes it"
-                               if self.mac else "Device IP (use Find to look it up)")
+        self.ip_box.setToolTip(f"MAC {self.mac}: si el router le cambia la IP, se actualiza sola"
+                               if self.mac else "IP de la luz (con Buscar la encontrás)")
 
     def _ip_typed(self, _text):
         # A hand-typed IP may be another device: forget the MAC until the next search
@@ -347,7 +352,7 @@ class DeviceRow(QWidget):
 
     def _search(self):
         self.find_btn.setEnabled(False)
-        self.find_btn.setText("Searching…")
+        self.find_btn.setText("Buscando…")
 
         def worker():
             try:
@@ -361,15 +366,15 @@ class DeviceRow(QWidget):
 
     def _show_found(self, found):
         self.find_btn.setEnabled(True)
-        self.find_btn.setText("Find")
+        self.find_btn.setText("Buscar")
         if not found:
-            QMessageBox.information(self, "Find", "No Tapo lights answered on this network.\n\n"
-                                    "Check that they are on and on the same Wi-Fi as this PC.")
+            QMessageBox.information(self, "Buscar", "Ninguna luz Tapo respondió en esta red.\n\n"
+                                    "Revisá que estén encendidas y en la misma red Wi-Fi que esta PC.")
             return
         menu = QMenu(self)
         for dev in found:
             typ = dev.matches_type(DEVICE_TYPES)
-            action = menu.addAction(dev.label() + ("" if typ else "  (not supported)"))
+            action = menu.addAction(dev.label() + ("" if typ else "  (no compatible)"))
             action.setEnabled(typ is not None)
             action.triggered.connect(lambda _, d=dev, t=typ: self._pick(d, t))
         menu.exec(self.find_btn.mapToGlobal(self.find_btn.rect().bottomLeft()))
@@ -419,6 +424,9 @@ class DeviceRow(QWidget):
 # Main GUI Window
 # -----------------------------
 
+RUNNING_STATUS = "Estado: sincronizando"
+
+
 class MainWindow(QWidget):
     letterbox_changed = pyqtSignal()  # black-bar config changed (keeps tray menu in sync)
 
@@ -452,8 +460,8 @@ class MainWindow(QWidget):
         layout.addWidget(title)
 
         subtitle = QLabel(
-            "Turn your Tapo bulbs and light strips into live ambient lighting\n"
-            "that follows your screen in real time."
+            "Tus lámparas y tiras Tapo como luz ambiental\n"
+            "que sigue la pantalla en tiempo real."
         )
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         subtitle.setStyleSheet("opacity: 0.85;")
@@ -461,19 +469,19 @@ class MainWindow(QWidget):
 
         # Monitor selector
         monitor_row = QHBoxLayout()
-        monitor_label = QLabel("Display:")
+        monitor_label = QLabel("Pantalla:")
         monitor_label.setStyleSheet("font-weight: bold;")
         self.monitor_box = QComboBox()
         self._populate_monitors()
         monitor_row.addWidget(monitor_label)
         monitor_row.addWidget(self.monitor_box, 1)
 
-        bars_label = QLabel("Black bars:")
+        bars_label = QLabel("Barras negras:")
         bars_label.setStyleSheet("font-weight: bold;")
         self.letterbox_box = QComboBox()
         self.letterbox_box.addItems([label for label, _ in LETTERBOX_OPTIONS])
         self.letterbox_box.setToolTip(
-            "Crop letterbox/pillarbox black bars so the lights follow the real picture edges"
+            "Deja afuera las barras negras de las películas, para que las luces sigan los bordes de la imagen"
         )
         self._sync_letterbox_combo()
         self.letterbox_box.activated.connect(self._on_letterbox_activated)
@@ -541,20 +549,20 @@ class MainWindow(QWidget):
 
         # Capture backend selector
         capture_row = QHBoxLayout()
-        capture_label = QLabel("Capture:")
+        capture_label = QLabel("Captura:")
         capture_label.setStyleSheet("font-weight: bold;")
         self.capture_box = QComboBox()
         for label, _ in CAPTURE_OPTIONS:
             self.capture_box.addItem(label)
         tooltip = (
-            "Auto: use DXGI and fall back to GDI if it is not available.\n"
-            "DXGI (GPU): faster, low CPU, and also captures fullscreen games.\n"
-            "GDI: compatible mode (slower; exclusive fullscreen games may look black)."
+            "Automática: usa DXGI y, si no está disponible, GDI.\n"
+            "DXGI (GPU): más rápida, usa poco procesador y también captura juegos a pantalla completa.\n"
+            "GDI: modo compatible (más lento; los juegos a pantalla completa pueden verse negros)."
         )
         if not capture.dxgi_installed():
             # bettercam/dxcam missing: only GDI capture is possible
             self.capture_box.model().item(CAPTURE_MODES.index(capture.CAPTURE_DXGI)).setEnabled(False)
-            tooltip += "\n\nDXGI is disabled: the bettercam package is not installed."
+            tooltip += "\n\nDXGI está desactivada: falta instalar el paquete bettercam."
         self.capture_box.setToolTip(tooltip)
         self._capture_mode = load_capture()
         self.capture_box.setCurrentIndex(CAPTURE_MODES.index(self._capture_mode))
@@ -563,13 +571,13 @@ class MainWindow(QWidget):
         capture_row.addWidget(capture_label)
         capture_row.addWidget(self.capture_box, 1)
 
-        smoothing_label = QLabel("Smoothing:")
+        smoothing_label = QLabel("Suavizado:")
         smoothing_label.setStyleSheet("font-weight: bold;")
         self.smoothing_box = QComboBox()
         self.smoothing_box.addItems([label for label, _ in SMOOTHING_OPTIONS])
         self.smoothing_box.setToolTip(
-            "Filters small color noise (flicker) without delaying big changes such as scene cuts.\n"
-            "Off: send exactly what is detected. High: strongest filtering of small changes."
+            "Filtra las variaciones chicas de color (parpadeo) sin demorar los cambios grandes, como los cortes.\n"
+            "Nada: envía exactamente lo que se detecta. Alto: el filtro más fuerte."
         )
         self.smoothing_box.setCurrentIndex(SMOOTHING_MODES.index(self.controller.smoothing))
         self.smoothing_box.activated.connect(self._on_smoothing_activated)
@@ -593,7 +601,7 @@ class MainWindow(QWidget):
             "de saturación (o cada 2 s).\n"
             "Suave: manda cada pasito de los fundidos, como hasta la 5.6 (la tira siempre\n"
             "ocupada: los cortes esperan más).\n"
-            "No cambia el «Smoothing» ni las estelas. Modos «Películas» e «Imágenes suaves»."
+            "No cambia el «Suavizado» ni las estelas. Modos «Películas» e «Imágenes suaves»."
         )
         self.response_box.setCurrentIndex(RESPONSE_KEYS.index(self.controller.response))
         self.response_box.activated.connect(self._on_response_activated)
@@ -690,10 +698,10 @@ class MainWindow(QWidget):
             self.add_row()
 
         buttons = QHBoxLayout()
-        add_btn = QPushButton("Add Device")
+        add_btn = QPushButton("Agregar luz")
         add_btn.clicked.connect(lambda: self.add_row())  # clicked() sends a bool: not an IP
 
-        creds_btn = QPushButton("Credentials")
+        creds_btn = QPushButton("Cuenta Tapo")
         creds_btn.clicked.connect(self.open_credentials)
 
         start_btn = QPushButton("Guardar e iniciar")
@@ -703,11 +711,11 @@ class MainWindow(QWidget):
         self.stop_btn.setEnabled(False)     # only while running
         self.stop_btn.clicked.connect(lambda: self.controller.stop())
 
-        quit_btn = QPushButton("Quit")
+        quit_btn = QPushButton("Salir")
         quit_btn.clicked.connect(self.quit_app)
 
-        support_btn = QPushButton("Support \u2665")
-        support_btn.setToolTip("TapsyncSHP is free. If it is useful to you, you can support it here.")
+        support_btn = QPushButton("Apoyar \u2665")
+        support_btn.setToolTip("TapsyncSHP es gratis. Si te sirve, podés apoyarla acá.")
         support_btn.clicked.connect(open_support_page)
 
         buttons.addWidget(add_btn)
@@ -721,7 +729,7 @@ class MainWindow(QWidget):
 
         # Status row
         status_row = QHBoxLayout()
-        self.status_label = QLabel("Status: Ready")
+        self.status_label = QLabel("Estado: lista")
         self.status_label.setStyleSheet("opacity: 0.9;")
         status_row.addWidget(self.status_label)
         status_row.addStretch()
@@ -755,7 +763,7 @@ class MainWindow(QWidget):
         layout.addWidget(self.stats_checkbox)
 
         # Small footer for open source vibe
-        footer = QLabel(f"TapsyncSHP {APP_VERSION} • Free & open source")
+        footer = QLabel(f"TapsyncSHP {APP_VERSION} • Gratis y de código abierto")
         footer.setAlignment(Qt.AlignmentFlag.AlignRight)
         footer.setStyleSheet("opacity: 0.6; font-size: 10px;")
         layout.addWidget(footer)
@@ -897,7 +905,7 @@ class MainWindow(QWidget):
             for i, m in enumerate(sct.monitors[1:], start=1):
                 self._monitor_sizes.append((m["width"], m["height"]))
                 self.monitor_box.addItem(
-                    f"Display {i}  ({m['width']}x{m['height']})"
+                    f"Pantalla {i}  ({m['width']}x{m['height']})"
                 )
 
     # Black bars (letterbox / pillarbox)
@@ -1131,7 +1139,7 @@ class MainWindow(QWidget):
 
     def save_and_start(self):
         if not ensure_credentials(self):
-            QMessageBox.warning(self, "Credentials required", "Please configure Tapo credentials first.")
+            QMessageBox.warning(self, "Falta la cuenta Tapo", "Primero cargá el correo y la contraseña de tu cuenta Tapo.")
             return
 
         data = []
@@ -1168,17 +1176,17 @@ class MainWindow(QWidget):
 
     def on_status_message(self, msg: str, is_error: bool):
         if is_error:
-            self.status_label.setText("Status: Error")
+            self.status_label.setText("Estado: error")
         else:
             # For non-error messages we keep it short; detailed text shows in popups
-            self.status_label.setText("Status: " + msg.split("\n")[0])
+            self.status_label.setText("Estado: " + msg.split("\n")[0])
         if is_error:
             QMessageBox.warning(self, "TapsyncSHP", msg)
 
     def _running_status(self):
         if self._capture_desc:
-            return f"Status: Running ({self._capture_desc})"
-        return "Status: Running"
+            return f"{RUNNING_STATUS} ({self._capture_desc})"
+        return RUNNING_STATUS
 
     def on_started(self):
         self._running = True
@@ -1191,8 +1199,8 @@ class MainWindow(QWidget):
         self.stop_btn.setEnabled(False)
         self.on_health_message("", False)
         self._capture_desc = ""
-        if self.status_label.text().startswith("Status: Running"):
-            self.status_label.setText("Status: Stopped")
+        if self.status_label.text().startswith(RUNNING_STATUS):
+            self.status_label.setText("Estado: detenida")
         self.stats_label.setText("")
         self._update_letterbox_label()
 
@@ -1247,13 +1255,13 @@ class TrayIcon(QSystemTrayIcon):
 
         menu = QMenu()
 
-        menu.addAction("Open Control Panel", self.open_window)
-        menu.addAction("Configure Credentials", self.open_credentials)
-        menu.addAction("Start TapsyncSHP", self.start_tapsyncshp)
-        menu.addAction("Stop TapsyncSHP", self.stop_tapsyncshp)
+        menu.addAction("Abrir la ventana", self.open_window)
+        menu.addAction("Cuenta Tapo", self.open_credentials)
+        menu.addAction("Iniciar", self.start_tapsyncshp)
+        menu.addAction("Detener", self.stop_tapsyncshp)
         menu.addSeparator()
 
-        bars_menu = menu.addMenu("Black bars")
+        bars_menu = menu.addMenu("Barras negras")
         self._letterbox_group = QActionGroup(bars_menu)
         self._letterbox_group.setExclusive(True)
         self._letterbox_actions = {}
@@ -1267,8 +1275,8 @@ class TrayIcon(QSystemTrayIcon):
         self._sync_letterbox_actions()
 
         menu.addSeparator()
-        menu.addAction("Support TapsyncSHP \u2665", open_support_page)
-        menu.addAction("Quit", self.quit_app)
+        menu.addAction("Apoyar TapsyncSHP \u2665", open_support_page)
+        menu.addAction("Salir", self.quit_app)
 
         self._menu = menu  # keep the menu (and its submenu) alive
         self.setContextMenu(menu)
@@ -1297,12 +1305,12 @@ class TrayIcon(QSystemTrayIcon):
 
     def start_tapsyncshp(self):
         if not ensure_credentials(self.window):
-            QMessageBox.warning(self.window, "Credentials required", "Please configure Tapo credentials first.")
+            QMessageBox.warning(self.window, "Falta la cuenta Tapo", "Primero cargá el correo y la contraseña de tu cuenta Tapo.")
             return
 
         config, monitor_index = load_config()
         if not config:
-            QMessageBox.information(self.window, "No devices", "No devices configured. Open the control panel first.")
+            QMessageBox.information(self.window, "No hay luces", "Todavía no hay luces cargadas. Agregá una en la ventana.")
             self.open_window()
             return
 
@@ -1375,8 +1383,18 @@ def load_app_icon():
     return None
 
 
+def translate_qt(app):
+    """Qt's own texts (the Yes / No buttons of the questions) in Spanish too."""
+    translator = QTranslator(app)
+    if translator.load("qtbase_es", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(translator)
+    else:
+        log.debug("Qt's Spanish translation was not found")
+
+
 def main():
     app = QApplication(sys.argv)
+    translate_qt(app)
     startup = STARTUP_FLAG in sys.argv[1:]
 
     app_icon = load_app_icon()

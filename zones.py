@@ -45,8 +45,8 @@ from settings import (
 # Zone Mapping UI
 # -----------------------------
 
-EDGE_LABELS = {"bottom": "Bottom", "top": "Top", "left": "Left", "right": "Right",
-               "center": "H Center", "vcenter": "V Center",
+EDGE_LABELS = {"bottom": "Abajo", "top": "Arriba", "left": "Izquierda", "right": "Derecha",
+               "center": "Centro H", "vcenter": "Centro V",
                **{e: f"Col {i}" for i, e in enumerate(COLUMN_EDGES, 1)}}
 EDGE_RGB = {
     "bottom": (80, 140, 255),
@@ -262,7 +262,7 @@ class MonitorPreviewWidget(QWidget):
         font = p.font()
         font.setPointSize(8)
         p.setFont(font)
-        p.drawText(active.adjusted(0, 0, 0, -active.height() / 2 - 8), Qt.AlignmentFlag.AlignCenter, "Screen")
+        p.drawText(active.adjusted(0, 0, 0, -active.height() / 2 - 8), Qt.AlignmentFlag.AlignCenter, "Pantalla")
 
         # Group segments by edge and find contiguous runs
         edge_segs = {e: [] for e in EDGES}
@@ -308,10 +308,10 @@ class MonitorPreviewWidget(QWidget):
         font.setPointSize(7)
         p.setFont(font)
         cx, cy = int(mon.center().x()), int(mon.center().y())
-        p.drawText(cx - 16, int(mon.top() - strip_t - 2), "Top")
-        p.drawText(cx - 16, int(mon.bottom() + strip_t + 12), "Bottom")
-        p.drawText(int(mon.left() - strip_t - 20), cy + 4, "Left")
-        p.drawText(int(mon.right() + strip_t + 3), cy + 4, "Right")
+        p.drawText(cx - 16, int(mon.top() - strip_t - 2), EDGE_LABELS["top"])
+        p.drawText(cx - 16, int(mon.bottom() + strip_t + 12), EDGE_LABELS["bottom"])
+        p.drawText(int(mon.left() - strip_t - 20), cy + 4, "Izq.")
+        p.drawText(int(mon.right() + strip_t + 3), cy + 4, "Der.")
 
         p.end()
 
@@ -320,9 +320,11 @@ class ZoneMappingDialog(QDialog):
     """Interactive dialog: click segments on a visual strip, light them up IRL,
     then assign the selection to a screen edge."""
 
+    _connected = pyqtSignal(str, bool)  # device thread -> GUI thread: (status text, connected)
+
     def __init__(self, ip, device_type, mappings=None, total_segments=50, parent=None, letterbox_fracs=None):
         super().__init__(parent)
-        self.setWindowTitle("Map Strip Zones")
+        self.setWindowTitle("Mapear zonas de la tira")
         self.setMinimumWidth(520)
         self._total = total_segments
         self._device_type = device_type
@@ -335,28 +337,29 @@ class ZoneMappingDialog(QDialog):
         self._loop_thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._loop_thread.start()
         self._dev = None
+        self._connected.connect(self._on_connected)
 
         # --- UI ---
         layout = QVBoxLayout()
 
-        self._status = QLabel("Connecting to device for live preview...")
+        self._status = QLabel("Conectando con la tira para verla en vivo…")
         self._status.setStyleSheet("opacity: 0.7;")
         layout.addWidget(self._status)
 
         # Saved mapping profiles
         profile_row = QHBoxLayout()
-        profile_row.addWidget(QLabel("Profile:"))
+        profile_row.addWidget(QLabel("Perfil:"))
         self._profile_box = QComboBox()
         self._profile_box.setMinimumWidth(180)
-        self._profile_box.setToolTip("Pick a saved profile to load its mapping")
+        self._profile_box.setToolTip("Elegí un perfil guardado para cargar su mapeo")
         self._profile_box.activated.connect(self._on_profile_chosen)
         profile_row.addWidget(self._profile_box, 1)
-        save_prof_btn = QPushButton("Save as…")
-        save_prof_btn.setToolTip("Save the current mapping as a named profile")
+        save_prof_btn = QPushButton("Guardar como…")
+        save_prof_btn.setToolTip("Guardar el mapeo actual como un perfil con nombre")
         save_prof_btn.clicked.connect(self._save_profile)
         profile_row.addWidget(save_prof_btn)
-        self._del_prof_btn = QPushButton("Delete")
-        self._del_prof_btn.setToolTip("Delete the selected profile")
+        self._del_prof_btn = QPushButton("Borrar")
+        self._del_prof_btn.setToolTip("Borrar el perfil elegido")
         self._del_prof_btn.clicked.connect(self._delete_profile)
         profile_row.addWidget(self._del_prof_btn)
         layout.addLayout(profile_row)
@@ -373,9 +376,9 @@ class ZoneMappingDialog(QDialog):
             self._monitor.set_bars(letterbox_fracs)
         layout.addWidget(self._monitor)
 
-        strip_label = QLabel("Click & drag to select segments (they light up on the real strip). "
-                             "H Center / V Center = a horizontal / vertical line through the middle "
-                             "of the screen:")
+        strip_label = QLabel("Hacé clic y arrastrá para elegir segmentos (se encienden en la tira real). "
+                             "Centro H / Centro V = una línea horizontal / vertical por el medio "
+                             "de la pantalla:")
         strip_label.setWordWrap(True)
         layout.addWidget(strip_label)
 
@@ -386,47 +389,47 @@ class ZoneMappingDialog(QDialog):
 
         # Assign buttons
         edge_row = QHBoxLayout()
-        edge_row.addWidget(QLabel("Assign to:"))
+        edge_row.addWidget(QLabel("Asignar a:"))
         for edge in BORDER_EDGES:
             btn = QPushButton(EDGE_LABELS[edge])
             r, g, b = EDGE_RGB[edge]
             btn.setStyleSheet(f"background-color: rgba({r},{g},{b},200); color: white; font-weight: bold;")
             btn.clicked.connect(lambda _, e=edge: self._assign_edge(e))
             edge_row.addWidget(btn)
-        clear_btn = QPushButton("Clear")
+        clear_btn = QPushButton("Quitar")
         clear_btn.clicked.connect(self._clear_selected)
         edge_row.addWidget(clear_btn)
         layout.addLayout(edge_row)
 
         # Vertical columns (strip zigzagging down and up a wall)
         col_row = QHBoxLayout()
-        col_row.addWidget(QLabel(f"{COLUMN_COUNT} columns:"))
+        col_row.addWidget(QLabel(f"{COLUMN_COUNT} columnas:"))
         self._col_box = QComboBox()
         for i, edge in enumerate(COLUMN_EDGES):
             self._col_box.addItem(EDGE_LABELS[edge], edge)
             self._col_box.setItemData(i, QColor(*EDGE_RGB[edge]), Qt.ItemDataRole.DecorationRole)
-        self._col_box.setToolTip(f"Column 1 = left of the screen, {COLUMN_COUNT} = right")
+        self._col_box.setToolTip(f"Columna 1 = izquierda de la pantalla, {COLUMN_COUNT} = derecha")
         col_row.addWidget(self._col_box)
-        col_assign_btn = QPushButton("Assign")
-        col_assign_btn.setToolTip("Assign the selected segments to this column")
+        col_assign_btn = QPushButton("Asignar")
+        col_assign_btn.setToolTip("Asignar los segmentos elegidos a esta columna")
         col_assign_btn.clicked.connect(lambda: self._assign_edge(self._col_box.currentData()))
         col_row.addWidget(col_assign_btn)
         col_row.addSpacing(12)
         zig_btn = QPushButton(f"Zigzag ×{COLUMN_COUNT}")
-        zig_btn.setToolTip(f"Split the selected segments (or the whole strip) into {COLUMN_COUNT} equal "
-                           "columns, left to right, alternating down / up")
+        zig_btn.setToolTip(f"Repartir los segmentos elegidos (o toda la tira) en {COLUMN_COUNT} columnas "
+                           "iguales, una bajando y la siguiente subiendo")
         zig_btn.clicked.connect(self._zigzag)
         col_row.addWidget(zig_btn)
         self._zig_side = QComboBox()
-        self._zig_side.addItems(["starts right", "starts left"])
-        self._zig_side.setToolTip("Side of the screen where the strip (its first segment) starts")
+        self._zig_side.addItems(["empieza a la derecha", "empieza a la izquierda"])
+        self._zig_side.setToolTip("Lado de la pantalla donde empieza la tira (su primer segmento)")
         col_row.addWidget(self._zig_side)
         self._zig_dir = QComboBox()
-        self._zig_dir.addItems(["1st goes ↓", "1st goes ↑"])
-        self._zig_dir.setToolTip("Direction of the strip in its first column (from its first segment)")
+        self._zig_dir.addItems(["la 1.ª baja ↓", "la 1.ª sube ↑"])
+        self._zig_dir.setToolTip("Hacia dónde va la tira en su primera columna (desde su primer segmento)")
         col_row.addWidget(self._zig_dir)
-        mirror_btn = QPushButton("⇆ Mirror")
-        mirror_btn.setToolTip(f"Swap the column order of the current mapping: Col 1 ↔ Col {COLUMN_COUNT}, "
+        mirror_btn = QPushButton("⇆ Espejar")
+        mirror_btn.setToolTip(f"Invertir el orden de las columnas del mapeo actual: Col 1 ↔ Col {COLUMN_COUNT}, "
                               f"Col 2 ↔ Col {COLUMN_COUNT - 1}…")
         mirror_btn.clicked.connect(self._mirror_columns)
         col_row.addWidget(mirror_btn)
@@ -447,21 +450,21 @@ class ZoneMappingDialog(QDialog):
         self._groups_scroll.setWidget(self._groups_widget)
         layout.addWidget(self._groups_scroll)
 
-        view_btn = QPushButton("View All Mappings on Strip")
+        view_btn = QPushButton("Ver todo el mapeo en la tira")
         view_btn.clicked.connect(self._preview_all)
         layout.addWidget(view_btn)
 
         # Global reverse toggle
-        rev_all_btn = QPushButton("Reverse Entire Strip Direction")
+        rev_all_btn = QPushButton("Invertir el sentido de toda la tira")
         rev_all_btn.clicked.connect(self._reverse_all)
         layout.addWidget(rev_all_btn)
 
         btns = QHBoxLayout()
-        ok_btn = QPushButton("Save")
+        ok_btn = QPushButton("Guardar")
         ok_btn.setDefault(True)
-        ok_btn.setToolTip("Keep this mapping for the device (then Save && Start in the main window)")
+        ok_btn.setToolTip("Usar este mapeo para la luz (después, «Guardar e iniciar» en la ventana principal)")
         ok_btn.clicked.connect(self.accept)
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton("Cancelar")
         cancel_btn.clicked.connect(self.reject)
         btns.addWidget(ok_btn)
         btns.addWidget(cancel_btn)
@@ -490,7 +493,7 @@ class ZoneMappingDialog(QDialog):
         box = self._profile_box
         box.blockSignals(True)
         box.clear()
-        box.addItem("— choose a profile —")
+        box.addItem("— elegir un perfil —")
         for name in sorted(self._profiles, key=str.lower):
             prof_type = self._profiles[name]["type"]
             box.addItem(name if not prof_type or prof_type == self._device_type else f"{name} ({prof_type})",
@@ -515,49 +518,54 @@ class ZoneMappingDialog(QDialog):
         self._preview_all()
         note = ""
         if prof["type"] and prof["type"] != self._device_type:
-            note = f" (made for {prof['type']}, adjusted to {self._total} segments)"
-        self._status.setText(f"Loaded profile \"{name}\"{note}.")
+            note = f" (hecho para {prof['type']}, ajustado a {self._total} segmentos)"
+        self._status.setText(f"Perfil «{name}» cargado{note}.")
 
     def _save_profile(self):
         mappings = self.get_mappings()
         if not mappings:
-            QMessageBox.information(self, "Save profile", "Map some segments first.")
+            QMessageBox.information(self, "Guardar perfil", "Primero mapeá algunos segmentos.")
             return
-        name, ok = QInputDialog.getText(self, "Save profile", "Profile name:",
+        name, ok = QInputDialog.getText(self, "Guardar perfil", "Nombre del perfil:",
                                         text=self._selected_profile() or "")
         name = name.strip()
         if not ok or not name:
             return
         profiles = load_zone_profiles()
         if name in profiles and QMessageBox.question(
-                self, "Save profile", f"Replace the profile \"{name}\"?") != QMessageBox.StandardButton.Yes:
+                self, "Guardar perfil", f"¿Reemplazar el perfil «{name}»?") != QMessageBox.StandardButton.Yes:
             return
         profiles[name] = {"type": self._device_type, "mappings": mappings}
         try:
             save_zone_profiles(profiles)
         except OSError as e:
-            QMessageBox.warning(self, "Save profile", f"Could not save the profile: {e}")
+            QMessageBox.warning(self, "Guardar perfil", f"No se pudo guardar el perfil: {e}")
             return
         self._reload_profiles(select=name)
-        self._status.setText(f"Profile \"{name}\" saved.")
+        self._status.setText(f"Perfil «{name}» guardado.")
 
     def _delete_profile(self):
         name = self._selected_profile()
         if not name:
-            QMessageBox.information(self, "Delete profile", "Choose a profile in the list first.")
+            QMessageBox.information(self, "Borrar perfil", "Primero elegí un perfil de la lista.")
             return
-        if QMessageBox.question(self, "Delete profile",
-                                f"Delete the profile \"{name}\"?") != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, "Borrar perfil",
+                                f"¿Borrar el perfil «{name}»?") != QMessageBox.StandardButton.Yes:
             return
         profiles = load_zone_profiles()
         profiles.pop(name, None)
         try:
             save_zone_profiles(profiles)
         except OSError as e:
-            QMessageBox.warning(self, "Delete profile", f"Could not delete the profile: {e}")
+            QMessageBox.warning(self, "Borrar perfil", f"No se pudo borrar el perfil: {e}")
             return
         self._reload_profiles()
-        self._status.setText(f"Profile \"{name}\" deleted.")
+        self._status.setText(f"Perfil «{name}» borrado.")
+
+    def _on_connected(self, text, connected):
+        self._status.setText(text)
+        if connected:
+            self._all_off()
 
     def _connect_device(self, ip, device_type):
         async def _do():
@@ -573,14 +581,10 @@ class ZoneMappingDialog(QDialog):
         def _done(future):
             try:
                 future.result()
-                QTimer.singleShot(0, lambda: self._status.setText(
-                    "Connected! Select segments and assign to edges."))
-                QTimer.singleShot(0, self._all_off)
+                self._connected.emit("¡Conectada! Elegí segmentos y asignalos a un borde.", True)
             except Exception as e:
-                # e is unbound after the except block, so format the text now
-                text = f"Live preview unavailable ({e}). You can still map visually."
                 log.warning("Zone preview: could not connect %s: %s", ip, e)
-                QTimer.singleShot(0, lambda: self._status.setText(text))
+                self._connected.emit(f"No se puede ver en vivo ({e}). Igual podés mapear acá.", False)
 
         f = asyncio.run_coroutine_threadsafe(_do(), self._loop)
         f.add_done_callback(_done)
@@ -655,12 +659,12 @@ class ZoneMappingDialog(QDialog):
         segments = selected or list(range(self._total))
         if len(segments) < COLUMN_COUNT:
             QMessageBox.information(self, "Zigzag",
-                                    f"Select at least {COLUMN_COUNT} segments (one per column).")
+                                    f"Elegí al menos {COLUMN_COUNT} segmentos (uno por columna).")
             return
         if not selected and self._assignments and QMessageBox.question(
                 self, "Zigzag",
-                f"Map the whole strip ({self._total} segments) as {COLUMN_COUNT} columns?\n"
-                "This replaces the current mapping.") != QMessageBox.StandardButton.Yes:
+                f"¿Mapear toda la tira ({self._total} segmentos) en {COLUMN_COUNT} columnas?\n"
+                "Reemplaza el mapeo actual.") != QMessageBox.StandardButton.Yes:
             return
         if not selected:
             self._assignments.clear()
@@ -686,7 +690,7 @@ class ZoneMappingDialog(QDialog):
         Each run keeps its direction (the strip still goes down / up the same way there)."""
         mirror = dict(zip(COLUMN_EDGES, reversed(COLUMN_EDGES)))
         if not any(e in mirror for e in self._assignments.values()):
-            QMessageBox.information(self, "Mirror", "No segments are mapped to columns yet.")
+            QMessageBox.information(self, "Espejar", "Todavía no hay segmentos mapeados a columnas.")
             return
         self._assignments = {s: mirror.get(e, e) for s, e in self._assignments.items()}
         self._directions = {(mirror.get(e, e), s): rev for (e, s), rev in self._directions.items()}
@@ -744,7 +748,7 @@ class ZoneMappingDialog(QDialog):
                 item.widget().deleteLater()
 
         if not groups:
-            empty = QLabel("No segments mapped yet")
+            empty = QLabel("Todavía no hay segmentos mapeados")
             empty.setStyleSheet("font-size: 11px;")
             grid.addWidget(empty, 0, 0)
 
@@ -763,16 +767,17 @@ class ZoneMappingDialog(QDialog):
             if start == end:
                 label.setText(head)  # single segment: no direction
                 continue
-            fwd, rev = ("L→R", "R→L") if edge in HORIZONTAL_EDGES else ("T→B", "B→T")
-            label.setToolTip("Direction on screen: L/R = left/right, T/B = top/bottom")
+            fwd, rev = ("I→D", "D→I") if edge in HORIZONTAL_EDGES else ("↓", "↑")
+            label.setToolTip("Sentido en la pantalla: I = izquierda, D = derecha, ↓ baja, ↑ sube")
 
             def _set_text(lbl=label, h=head, f=fwd, rv=rev, e=edge, s=start):
                 lbl.setText(f"{h} &nbsp;{rv if self._directions.get((e, s), False) else f}")
 
             _set_text()
             btn = QPushButton("⇄")
+            btn.setStyleSheet("padding: 2px 0;")
             btn.setFixedWidth(28)
-            btn.setToolTip("Flip direction")
+            btn.setToolTip("Invertir el sentido")
 
             def _flip(_, e=edge, s=start, upd=_set_text):
                 self._directions[(e, s)] = not self._directions.get((e, s), False)

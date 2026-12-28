@@ -4,7 +4,7 @@ Everyday-reliability checks (fake lights and screen, no hardware, no network).
     python tools/test_reliability.py                  # everything
     python tools/test_reliability.py suspend config   # only some groups
 
-Covers: the sync survives the PC being suspended, "Add Device" adds an empty
+Covers: the sync survives the PC being suspended, "Agregar luz" adds an empty
 row, tapo_devices.json survives interrupted / damaged / simultaneous writes,
 lights that are off when the sync starts join later (but a rejected login is
 not retried), any password can be saved, discovery problems reach the log, and
@@ -35,8 +35,8 @@ import settings  # noqa: E402
 
 NET, STRIP, BULB = fakes.NET, fakes.STRIP, fakes.BULB
 MAC = "AA-BB-CC-12-34-56"
-LOST = "lost control of all devices"
-NONE_CONNECTED = "No devices connected"
+LOST = "perdió el control de todas las luces"
+NONE_CONNECTED = "No se conectó ninguna luz"
 failures = []
 
 
@@ -213,7 +213,7 @@ def test_suspend():
 
 
 def test_add_device():
-    print("Add Device button:")
+    print("Agregar luz button:")
     use_config({"devices": fakes.CONFIG[:1]})
     app = gui.QApplication.instance()
     monitors = [{"left": 0, "top": 0, "width": 1920, "height": 1080}] * 2
@@ -222,7 +222,7 @@ def test_add_device():
     try:
         win = gui.MainWindow(engine.AmbilightController(), None)
         before = win.rows.count()
-        next(b for b in win.findChildren(gui.QPushButton) if b.text() == "Add Device").click()
+        next(b for b in win.findChildren(gui.QPushButton) if b.text() == "Agregar luz").click()
         row = win.rows.itemAt(win.rows.count() - 1).widget()
         check(win.rows.count() == before + 1, "adds one row")
         check(row.ip_box.text() == "", f"its IP is empty (got {row.ip_box.text()!r})")
