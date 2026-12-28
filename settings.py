@@ -24,6 +24,7 @@ from color import (
     DARK_BOOST_MAX,
     DEFAULT_COLOR_WEIGHTING,
     DEFAULT_MODE,
+    MAX_BRIGHTNESS_MIN,
     MIN_BRIGHTNESS_MAX,
     normalize_color_weighting,
     normalize_mode,
@@ -142,6 +143,16 @@ def normalize_response(value):
     value = str(value).strip().lower() if value is not None else ""
     return value if value in RESPONSES else DEFAULT_RESPONSE
 
+# "Al detener": what Stop / Quit does with the lights
+ON_STOP_OFF, ON_STOP_RESTORE = "off", "restore"
+ON_STOP_CHOICES = (ON_STOP_OFF, ON_STOP_RESTORE)
+
+
+def normalize_on_stop(value):
+    value = str(value).strip().lower() if value is not None else ""
+    return value if value in ON_STOP_CHOICES else ON_STOP_OFF
+
+
 TRAIL_MAX_S, SPREAD_MAX = 3.0, 2.0
 COLUMN_BLEND_MAX, COLUMN_OVERLAP_MAX = 0.45, 0.5
 SOFT_MAX_S, SOFT_BLUR_MAX = 10.0, 10.0
@@ -161,7 +172,10 @@ DEFAULT_TUNING = {
     "music_palette": DEFAULT_PALETTE,  # music mode: one of music.PALETTE_KEYS
     "music_lead": 0.8,      # music mode: beats are drawn this share of the send time early (0 = off)
     "min_brightness": 0.0,  # screen modes: lowest LED brightness of a lit segment (0-60 %, 0 = off)
+    "max_brightness": 100.0,  # every mode: highest LED brightness (10-100 %, 100 = no limit)
     "dark_boost": 0.0,      # screen modes: lift of dark scenes (0-100, 0 = off)
+    "on_stop": ON_STOP_OFF,   # "off" | "restore": switch the lights off, or leave them as they were
+    "natural_whites": True,   # screen modes, bulbs: near-gray colors with the white LEDs
     "gamma": 1.4,           # strip brightness curve: 1.0 = linear, higher = darker shadows
     "fixed_effect_id": True,  # reuse one effect id per strip, so frames update it in place
     "trail_s": 0.5,         # strips: a segment left by a moving object fades out over this time (0 = off)
@@ -382,6 +396,9 @@ def load_tuning():
         if key == "response":
             tuning[key] = normalize_response(raw.get(key, default))
             continue
+        if key == "on_stop":
+            tuning[key] = normalize_on_stop(raw.get(key, default))
+            continue
         if isinstance(default, bool):
             value = raw.get(key, default)
             if isinstance(value, bool):
@@ -406,6 +423,7 @@ def load_tuning():
     tuning["soft_blur"] = min(tuning["soft_blur"], SOFT_BLUR_MAX)
     tuning["music_lead"] = min(tuning["music_lead"], 1.5)
     tuning["min_brightness"] = min(tuning["min_brightness"], float(MIN_BRIGHTNESS_MAX))
+    tuning["max_brightness"] = min(max(tuning["max_brightness"], float(MAX_BRIGHTNESS_MIN)), 100.0)
     tuning["dark_boost"] = min(tuning["dark_boost"], float(DARK_BOOST_MAX))
     return tuning
 

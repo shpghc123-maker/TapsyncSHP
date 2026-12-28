@@ -25,12 +25,14 @@ from tapo.requests import (
 import capture
 import discovery
 import letterbox
+import lights
 from audio import AudioEngine
 from color import (
     COLOR_VIVID,
     COLUMN_EDGES,
     DARK_BOOST_MAX,
     FLASH_WINDOW_S,
+    MAX_BRIGHTNESS_MIN,
     MIN_BRIGHTNESS_MAX,
     MODE_MUSIC,
     MODE_SOFT,
@@ -63,6 +65,8 @@ from music import (
     normalize_palette,
 )
 from settings import (
+    ON_STOP_OFF,
+    ON_STOP_RESTORE,
     RESPONSE_BALANCED,
     RESPONSE_FAST,
     STRIP_SEGMENTS,
@@ -75,6 +79,7 @@ from settings import (
     load_show_stats,
     load_tuning,
     log,
+    normalize_on_stop,
     normalize_response,
     remember_device_mac,
     update_device_address,
@@ -349,11 +354,12 @@ RAMP_POLL_S = 0.03     # with no new frames, pace of the steps that finish a fad
 IDLE_PAUSE_S = 0.002   # breather after a DXGI wait that brought no new image
 DXGI_WAIT_MS = 50      # max time the capture thread blocks waiting for a new desktop frame
 HW_TAU_SCALE = 0.5     # software smoothing left when the strip fades by itself (avoids adding lags)
-EFFECT_ID_PREFIX = "7a906f5fc0d84e2b9d31"   # + device index -> 32 hex chars
+HEALTH_POLL_S = 60.0   # signal and overheating of each light are read this often, when it is free
 
 
-async def connect_device(client, typ, ip):
-    """Open the tapo handler for one configured device and switch it on."""
+async def connect_device(client, typ, ip, look=None):
+    """Open the tapo handler for one configured device and switch it on (after ``look(dev)``,
+    which can still see how it was)."""
     factories = {
         "L920": "l920",
         "L930": "l930",
@@ -364,6 +370,8 @@ async def connect_device(client, typ, ip):
     # tapo >= 0.9 removed ApiClient.generic(); a color-bulb handler covers what "Generic" needs
     factory = factories.get(typ) or ("generic" if hasattr(client, "generic") else "l530")
     dev = await getattr(client, factory)(ip)
+    if look is not None:
+        await look(dev)
     await dev.on()
     return dev
 
@@ -390,15 +398,22 @@ def is_login_error(err):
     return "Unauthorized" in text or "InvalidCredentials" in text
 
 
-async def turn_off_devices(devices):
-    """Switch every connected device off concurrently; failures/timeouts of one don't affect the others."""
-    async def off(entry):
+async def release_devices(devices, on_stop=ON_STOP_OFF):
+    """Switch every connected device off, or leave it as it was before the sync, concurrently;
+    failures/timeouts of one don't affect the others."""
+    async def release(entry):
+        if on_stop == ON_STOP_RESTORE:
+            try:
+                await asyncio.wait_for(lights.restore(entry["dev"], entry.get("state")), DEVICE_OFF_TIMEOUT_S)
+                return
+            except Exception as e:
+                log.warning("Could not leave %s as it was, turning it off: %s", entry["ip"], error_text(e))
         try:
             await asyncio.wait_for(entry["dev"].off(), DEVICE_OFF_TIMEOUT_S)
         except Exception as e:
             log.warning("Could not turn off %s: %s", entry["ip"], error_text(e))
 
-    await asyncio.gather(*(off(entry) for entry in devices if entry["dev"] is not None))
+    await asyncio.gather(*(release(entry) for entry in devices if entry["dev"] is not None))
 
 
 RAMP_HUE_EPS = 1.0   # skip thresholds while the smoother is ramping (deg / %)
@@ -598,6 +613,7 @@ class AmbilightController(QObject):
     crop_message = pyqtSignal(str)   # black-bar crop in effect (capture thread -> UI)
     capture_message = pyqtSignal(str)  # capture backend in use, "" when stopped (capture thread -> UI)
     device_moved = pyqtSignal(str, str)  # (mac, new ip): a device was found at a new address
+    health_message = pyqtSignal(str, bool)  # signal of every light, one per line; True = one overheats
 
     def __init__(self):
         super().__init__()
@@ -620,7 +636,10 @@ class AmbilightController(QObject):
         self.music_palette = tuning["music_palette"]
         # Read by every device_sender iteration: the sliders act while running
         self.min_brightness = tuning["min_brightness"]
+        self.max_brightness = tuning["max_brightness"]
         self.dark_boost = tuning["dark_boost"]
+        self.natural_whites = tuning["natural_whites"]
+        self.on_stop = tuning["on_stop"]    # read when the sync ends
         # Read by every device_sender iteration / every captured frame
         self.hold_flashes = tuning["hold_flashes"]
         self.color_weighting = tuning["color_weighting"]
@@ -635,9 +654,16 @@ class AmbilightController(QObject):
     def set_color_weighting(self, weighting):
         self.color_weighting = normalize_color_weighting(weighting)
 
-    def set_brightness_controls(self, min_brightness, dark_boost):
+    def set_brightness_controls(self, min_brightness, dark_boost, max_brightness=100.0):
         self.min_brightness = min(max(float(min_brightness), 0.0), float(MIN_BRIGHTNESS_MAX))
         self.dark_boost = min(max(float(dark_boost), 0.0), float(DARK_BOOST_MAX))
+        self.max_brightness = min(max(float(max_brightness), float(MAX_BRIGHTNESS_MIN)), 100.0)
+
+    def set_natural_whites(self, enabled):
+        self.natural_whites = bool(enabled)
+
+    def set_on_stop(self, choice):
+        self.on_stop = normalize_on_stop(choice)
 
     def set_xmas_scene(self, scene):
         self.xmas_scene = normalize_scene(scene)
@@ -792,10 +818,36 @@ class AmbilightController(QObject):
                     except OSError as e:
                         log.warning("Could not save the MAC of %s: %s", f.ip, e)
 
+        health_shown = None
+
+        def note_health(entry, health):
+            """Show a light's signal; tell once when it starts to overheat."""
+            nonlocal health_shown
+            if health is None:
+                return
+            name = f"{entry['type']} {entry['ip']}"
+            before, entry["health"] = entry.get("health"), health
+            if health.overheated and not (before and before.overheated):
+                log.warning("%s reports that it is overheating", name)
+                self.status_message.emit(f"La luz {name} se está sobrecalentando. Revisá que tenga ventilación "
+                                         "o bajá el «Brillo máximo».", False)
+            everyone = devices if any(e is entry for e in devices) else [*devices, entry]
+            known = [e for e in everyone if e.get("health")]
+            shown = ("\n".join(lights.describe_health(f"{e['type']} {e['ip']}", e["health"]) for e in known),
+                     any(e["health"].overheated for e in known))
+            if shown != health_shown:
+                health_shown = shown
+                self.health_message.emit(*shown)
+
         async def open_light(entry, ip):
             """Connect one light and leave its handler in the entry."""
+            async def look(dev):
+                state, health = await lights.read_info(dev)
+                entry.setdefault("state", state)    # later in the run it already shows our colors
+                note_health(entry, health)
+
             entry["dev"] = await asyncio.wait_for(
-                connect_device(client, entry["type"], ip), DEVICE_CONNECT_TIMEOUT_S)
+                connect_device(client, entry["type"], ip, look), DEVICE_CONNECT_TIMEOUT_S)
 
         async def find_and_open(entry):
             """open_light at its saved IP or, failing that, at the one its MAC has now."""
@@ -863,7 +915,7 @@ class AmbilightController(QObject):
             await wait_for_first_light()
 
         if stop_event.is_set():
-            await turn_off_devices(devices)
+            await release_devices(devices, self.on_stop)
             return
 
         def none_connected(ips):
@@ -941,10 +993,11 @@ class AmbilightController(QObject):
         last_ok = [start_time] * len(devices)  # last successful send (a session refresh doesn't count)
         warned = [False] * len(devices)        # "not responding" notice shown for this outage
 
-        def build_payload(entry, idx, vals, off, transition=0):
+        def build_payload(entry, idx, vals, off, transition=0, white=False):
             """Turn final integer rows (values Nx3, off mask N) into a device coroutine factory.
 
             transition: ms the strip takes to fade to these colors (only with hw_transition).
+            white: show it with the white LEDs of a bulb.
             """
             dev = entry["dev"]
             rows = vals.astype(np.intp).tolist()
@@ -971,7 +1024,7 @@ class AmbilightController(QObject):
                         .with_transition(transition)
                     )
                     if fixed_effect_id:
-                        effect = effect.with_id(f"{EFFECT_ID_PREFIX}{idx:012x}")
+                        effect = effect.with_id(f"{lights.EFFECT_ID_PREFIX}{idx:012x}")
                     return lambda: dev.set_lighting_effect(effect)
                 effect = SegmentEffect(
                     name="TapsyncSHP",
@@ -983,9 +1036,12 @@ class AmbilightController(QObject):
                 ).with_segments(list(range(plans[idx].total_segments))).with_states(states)
                 if fixed_effect_id:
                     # The default is a random id per object, i.e. a "new effect" every frame
-                    effect = effect.with_id(f"{EFFECT_ID_PREFIX}{idx:012x}")
+                    effect = effect.with_id(f"{lights.EFFECT_ID_PREFIX}{idx:012x}")
                 return lambda: dev.set_segment_effect(effect)
             b_hue, b_sat, b_bri = rows[0]
+            if white:
+                kelvin = lights.white_kelvin(b_hue, b_sat)
+                return lambda: dev.set().color_temperature(kelvin).brightness(b_bri).send(dev)
             # Single combined call: hue + saturation + brightness
             return lambda: dev.set().hue_saturation(b_hue, b_sat).brightness(b_bri).send(dev)
 
@@ -1035,6 +1091,17 @@ class AmbilightController(QObject):
             # a gradual change is being held back (it is sent by profile.max_s at the latest)
             urgent_since = None
             held_back = False
+            sent_ceiling = None     # "Brillo máximo" of the last send
+            has_whites = not is_strip and entry["type"] in lights.WHITE_TYPES
+            whites = lights.WhiteSwitch()
+            health_at = perf() + HEALTH_POLL_S      # next reading of the signal
+
+            async def check_health():
+                nonlocal health_at
+                _, health = await lights.read_info(entry["dev"])
+                note_health(entry, health)
+                health_at = perf() + HEALTH_POLL_S
+
             frame_ready = bus.subscribe(asyncio.get_running_loop())
             while not stop_event.is_set():
                 wait_s = 0.5
@@ -1188,12 +1255,22 @@ class AmbilightController(QObject):
                     vals[:, 2] = boost_dark(vals[:, 2], self.dark_boost)
                 if is_strip:
                     vals[:, 2] = apply_gamma(vals[:, 2], gamma)
-                if screen_mode and self.min_brightness > 0:
-                    lit = ~np.asarray(off, dtype=bool)
-                    vals[lit, 2] = lift_floor(vals[lit, 2], self.min_brightness)
-                vals[:, 0] = np.rint(vals[:, 0]) % 360.0
-                vals[:, 1:3] = np.clip(np.rint(vals[:, 1:3]), 1.0, 100.0)
+                floor = self.min_brightness if screen_mode else 0.0
+                ceiling = self.max_brightness
+                lit = ~np.asarray(off, dtype=bool)
+                final = vals.copy()
+                if floor > 0 or ceiling < 100:
+                    final[lit, 2] = lift_floor(vals[lit, 2], floor, ceiling)
+                if floor > 0:
+                    vals[lit, 2] = lift_floor(vals[lit, 2], floor)
+                for v in (vals, final):
+                    v[:, 0] = np.rint(v[:, 0]) % 360.0
+                    v[:, 1:3] = np.clip(np.rint(v[:, 1:3]), 1.0, 100.0)
+                # What to send is decided without the ceiling: dimmed for the night, the lights
+                # still follow the picture with the same detail
                 vec = (vals.astype(np.float32), off)
+                if ceiling != sent_ceiling:
+                    sent_ceiling, last_sent = ceiling, None
                 if screen_mode and urgent_since is None and (
                         new_cut or held is not None
                         or (jump is not None and int(np.count_nonzero(jump)) >= URGENT_JUMP_ROWS)):
@@ -1211,6 +1288,8 @@ class AmbilightController(QObject):
                         last_sent, vec, RAMP_HUE_EPS, RAMP_SV_EPS)
                     if is_new:
                         stats.add_skip()
+                    if perf() >= health_at and not entry["failures"]:
+                        await check_health()    # the light is free now
                     continue
                 held_back = False
 
@@ -1221,7 +1300,8 @@ class AmbilightController(QObject):
                     transition = transition_ms
                 else:
                     transition = 0 if cut_pending or tau <= 0.0 else transition_ms
-                make_request = build_payload(entry, idx, *vec, transition)
+                white = has_whites and screen_mode and self.natural_whites and whites.update(final[0, 1])
+                make_request = build_payload(entry, idx, final, off, transition, white)
                 t0 = perf()
                 age_ms = None if festive else (t0 - colors.captured_at) * 1000.0
                 if urgent_since is not None:
@@ -1237,6 +1317,8 @@ class AmbilightController(QObject):
                     last_sent_at = last_ok[idx] = perf()
                     sent_ver, sent_cuts, sent_rows = seen, cuts, screen_rows
                     frame_rows = {v: r for v, r in frame_rows.items() if v > sent_ver}
+                    if perf() >= health_at + HEALTH_POLL_S:
+                        await check_health()    # never free (music, lights in motion): now or never
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -1326,7 +1408,7 @@ class AmbilightController(QObject):
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
             await asyncio.to_thread(capture_thread.join, 2.0)
-            await turn_off_devices(devices)
+            await release_devices(devices, self.on_stop)
 
     def _capture_loop(self, bus, plans, stats, stop_event, monitor_index=0, boost_thread=False,
                       spread=(), column_filters=None):

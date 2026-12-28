@@ -760,6 +760,7 @@ def apply_gamma(v_pct, gamma):
 
 DARK_BOOST_MAX = 100
 MIN_BRIGHTNESS_MAX = 60
+MAX_BRIGHTNESS_MIN = 10     # lowest setting of "Brillo máximo"
 FLOOR_RAMP = 1.5     # LED percent: the minimum brightness fades in over the lowest values
                      # (a dark video is ~5 % on the LEDs, so the ramp must stay well below)
 
@@ -773,16 +774,19 @@ def boost_dark(v_pct, amount):
     return 100.0 * (np.clip(v_pct, 0.0, 100.0) / 100.0) ** (1.0 / (1.0 + 2.0 * amount))
 
 
-def lift_floor(v_pct, floor):
-    """"Brillo mínimo": lit values are spread over [floor, 100] (LED percent) so dark scenes
-    never get too dim; true black stays black and reaches the floor over FLOOR_RAMP."""
+def lift_floor(v_pct, floor, ceiling=100.0):
+    """"Brillo mínimo" / "Brillo máximo": lit values are spread over [floor, ceiling] (LED
+    percent), so dark scenes never get too dim nor bright ones too bright, without flattening
+    either; true black stays black and reaches the floor over FLOOR_RAMP. The ceiling wins
+    over a higher floor."""
     v = np.clip(np.asarray(v_pct, dtype=np.float64), 0.0, 100.0)
-    floor = min(max(float(floor), 0.0), float(MIN_BRIGHTNESS_MAX))
+    ceiling = min(max(float(ceiling), float(MAX_BRIGHTNESS_MIN)), 100.0)
+    floor = min(max(float(floor), 0.0), float(MIN_BRIGHTNESS_MAX), ceiling)
     if floor <= 0.0:
-        return v
+        return v * (ceiling / 100.0)
     ramp = np.clip(v / FLOOR_RAMP, 0.0, 1.0)
     ramp = ramp * ramp * (3.0 - 2.0 * ramp)
-    return floor * ramp + (100.0 - floor) * v / 100.0
+    return floor * ramp + (ceiling - floor) * v / 100.0
 
 
 def hsv_distance(a, b):

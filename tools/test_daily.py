@@ -10,6 +10,7 @@ maximum brightness, what happens to the lights on Stop, natural whites on bulbs,
 signal / overheating line, and that the window is entirely in Spanish.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import uuid
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -25,10 +27,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
+import numpy as np  # noqa: E402
 import test_controller as fakes  # noqa: E402
 import test_reliability as rel  # noqa: E402
+from tapo.requests import LightingEffect, LightingEffectPreset, LightingEffectType  # noqa: E402
 
+import color  # noqa: E402
+import engine  # noqa: E402
 import gui  # noqa: E402
+import lights  # noqa: E402
 import settings  # noqa: E402
 
 NET, STRIP, BULB = fakes.NET, fakes.STRIP, fakes.BULB
@@ -204,7 +211,287 @@ def test_startup():
         rel.Client.rejected = False
 
 
-GROUPS = {"instance": test_instance, "startup": test_startup}
+class Lamp(rel.Light):
+    """A light with a real state, which it reports and which every request changes."""
+    all = {}        # noqa: RUF012 - ip -> state, set by the checks
+    reads = 0
+    mute = False    # does not answer get_device_info
+
+    @property
+    def now(self):
+        return Lamp.all.setdefault(self.ip, {"device_on": False})
+
+    async def get_device_info(self):
+        await self._request()
+        Lamp.reads += 1
+        if Lamp.mute:
+            raise fakes.FakeTapoError("no info")
+        base = {"device_on": True, "brightness": 50, "hue": None, "saturation": None, "color_temp": 0,
+                "lighting_effect": None, "default_states": None, "rssi": -52, "overheated": False}
+        return types.SimpleNamespace(**{**base, **self.now})
+
+    async def on(self):
+        await super().on()
+        self.now["device_on"] = True
+
+    async def off(self):
+        await super().off()
+        self.now["device_on"] = False
+
+    async def set_segment_effect(self, effect):
+        await super().set_segment_effect(effect) if hasattr(effect, "states") else await self._send()
+        self.now.update(device_on=True, lighting_effect=effect, sent=effect)
+
+    async def set_lighting_effect(self, effect):
+        await self._send()
+        self.now.update(device_on=True, lighting_effect=effect, sent=effect)
+
+    def set(self):
+        dev, want = self, {"device_on": True}
+
+        class Builder:
+            def hue_saturation(self, h, s):
+                want.update(hue=h, saturation=s, color_temp=0)
+                return self
+
+            def color_temperature(self, k):
+                want.update(color_temp=k)
+                return self
+
+            def brightness(self, b):
+                want["brightness"] = b
+                return self
+
+            def off(self):
+                want["device_on"] = False
+                return self
+
+            async def send(self, _dev):
+                await dev._send()
+                dev.now.update(want, lighting_effect=None)
+                Lamp.log.append((dev.ip, dict(want)))
+
+        return Builder()
+
+    log = []        # noqa: RUF012 - (ip, request) of every set()
+
+
+class LampClient(rel.Client):
+    async def _connect(self, ip):
+        await super()._connect(ip)
+        return Lamp(ip)
+
+
+@contextlib.contextmanager
+def lamps(states=None, color=(0, 0, 255), settings_=None, **kw):
+    """syncing() with lights that have a state (``states``: ip -> what they show before)."""
+    Lamp.all = {STRIP: {}, BULB: {}, **{ip: dict(s) for ip, s in (states or {}).items()}}
+    Lamp.log, Lamp.reads = [], 0
+    saved, rel.Client = rel.Client, LampClient
+    shown, rel.Screen.color = rel.Screen.color, color
+    tuning = engine.load_tuning
+    engine.load_tuning = lambda: {**settings.DEFAULT_TUNING, **(settings_ or {})}
+    try:
+        with rel.syncing(**kw) as run:
+            yield run
+    finally:
+        rel.Client, rel.Screen.color, engine.load_tuning = saved, shown, tuning
+
+
+def strip_level():
+    """Brightness of the strip in its last write."""
+    return max(v for _, _, v in rel.Light.sent[-1])
+
+
+def test_ceiling():
+    print("maximum brightness:")
+    v = np.array([0.0, 1.0, 5.0, 20.0, 50.0, 100.0])
+    check(np.array_equal(color.lift_floor(v, 0), v) and np.allclose(color.lift_floor(v, 20), color.lift_floor(v, 20, 100)),
+          "100 % changes nothing")
+    check(np.allclose(color.lift_floor(v, 0, 40), v * 0.4), "40 %: everything goes down in proportion")
+    both = color.lift_floor(v, 20, 50)
+    check(both[0] == 0 and both[-1] == 50 and 20 <= both[2] < 25 and np.all(np.diff(both) > 0),
+          f"with a minimum, lit zones stay between both ({np.round(both, 1)})")
+    check(color.lift_floor(v, 60, 30).max() == 30, "if the minimum is higher, the maximum wins")
+
+    for mode in ("video", "soft", "xmas"):
+        with lamps(color=(255, 255, 255), settings_={"max_brightness": 30.0, "mode": mode}) as run:
+            run.wait_sends(4, STRIP)
+            top = max(v for states in rel.Light.sent for _, _, v in states)
+            check(top <= 30, f"mode {mode}: never above 30 % ({top} %)")
+    with lamps(color=(255, 255, 255)) as run:
+        run.wait_sends(2, STRIP)
+        before = strip_level()
+        run.ctl.set_brightness_controls(0, 0, 25)
+        ok = fakes.wait_until(lambda: strip_level() == 25 and Lamp.log and Lamp.log[-1][1]["brightness"] == 25, 2)
+        check(before == 100 and ok, f"moving the slider acts at once, strip and bulb ({before} -> {strip_level()} %)")
+
+    # Small steps are not lost at night: what to send is decided before dimming
+    counts = []
+    for ceiling in (100.0, 20.0):
+        with lamps(color=(100, 100, 100), settings_={"max_brightness": ceiling, "smoothing": "off"}) as run:
+            run.wait_sends(2, STRIP)
+            n0 = len(rel.Light.sent)
+            for level in range(100, 190, 15):
+                rel.Screen.color = (level,) * 3
+                time.sleep(0.25)
+            counts.append(len(rel.Light.sent) - n0)
+    check(counts[1] >= counts[0] - 1 and counts[0] >= 4, f"dimmed, a fade gets as many steps ({counts})")
+
+
+def test_stop():
+    print("what Stop leaves:")
+    warm = {"device_on": True, "color_temp": 2700, "brightness": 35, "hue": 0, "saturation": 0}
+    red = {"device_on": True, "color_temp": 0, "brightness": 80, "hue": 5, "saturation": 90}
+
+    def after(states, choice="restore", **kw):
+        with lamps(states, settings_={"on_stop": choice}, **kw) as run:
+            run.wait_sends(2, STRIP, BULB)
+            run.ctl.stop(join=True)
+            fakes.wait_idle(run.ctl)
+            return Lamp.all[STRIP], Lamp.all[BULB]
+
+    def same(now, want):
+        return all(now.get(k) == v for k, v in want.items() if k not in ("hue", "saturation") or not want["color_temp"])
+
+    strip, bulb = after({STRIP: red, BULB: warm}, "off")
+    check(not strip["device_on"] and not bulb["device_on"], "«Apagar las luces» (default): both off")
+    strip, bulb = after({STRIP: red, BULB: warm})
+    check(same(strip, red) and strip["lighting_effect"] is None, f"a color comes back ({strip['hue']}, {strip['saturation']})")
+    check(same(bulb, warm), f"a white comes back ({bulb['color_temp']} K, {bulb['brightness']} %)")
+    strip, bulb = after({STRIP: {**red, "device_on": False}, BULB: {**warm, "device_on": False}})
+    check(not strip["device_on"] and not bulb["device_on"], "lights that were off end up off")
+    check(bulb["color_temp"] == 2700 and strip["hue"] == 5, "keeping their color for the next time")
+
+    def effect(name, eid="x", custom=False, sequence=None):
+        e = LightingEffect(name, LightingEffectType.Sequence, custom, True, 60, [(200, 80, 100)]).with_id(eid)
+        return e.with_sequence(sequence) if sequence else e
+
+    aurora = {"device_on": True, "lighting_effect": effect("Aurora")}
+    check(after({STRIP: aurora})[0]["sent"] == LightingEffectPreset.Aurora, "a Tapo effect runs again")
+    full = effect("Mine", "abc", True, [(10, 100, 100), (90, 100, 100)])
+    mine = {"device_on": True, "lighting_effect": effect("Mine", "abc", True),
+            "default_states": types.SimpleNamespace(state=types.SimpleNamespace(lighting_effect=full))}
+    sent = after({STRIP: mine})[0]["sent"]
+    check(getattr(sent, "id", None) == "abc" and len(sent.sequence) == 2, "one made in the app too, if the light describes it")
+    strip = after({STRIP: {"device_on": True, "lighting_effect": effect("Other", "zzz", True)}})[0]
+    check(strip["hue"] == 200 and strip["brightness"] == 60, "otherwise, its main color")
+    ours = {"device_on": True, "lighting_effect": effect("TapsyncSHP", lights.EFFECT_ID_PREFIX + "0" * 12, True)}
+    check(not after({STRIP: ours})[0]["device_on"], "left over from a sync that crashed: off")
+    Lamp.mute = True
+    try:
+        strip, bulb = after({STRIP: red, BULB: warm})
+        check(not strip["device_on"] and not bulb["device_on"], "a light that does not tell its state: off")
+    finally:
+        Lamp.mute = False
+
+    with lamps({STRIP: red, BULB: warm}, settings_={"on_stop": "restore"}) as run:
+        run.wait_sends(2, STRIP, BULB)
+        NET.offline.add(BULB)
+        time.sleep(1.2)
+        NET.offline.clear()
+        run.wait_sends(2, BULB)
+        run.ctl.start(run.config, 0)
+        run.wait_sends(2, STRIP, BULB)
+        run.ctl.stop(join=True)
+        fakes.wait_idle(run.ctl)
+        check(same(Lamp.all[BULB], warm) and same(Lamp.all[STRIP], red),
+              "also after an outage and after pressing Start again")
+
+
+def test_whites():
+    print("natural whites:")
+    check(lights.white_kelvin(0, 0) == 6500 and lights.white_kelvin(220, 10) == 6500, "neutral and cold grays: 6500 K")
+    warm = [lights.white_kelvin(30, s) for s in range(0, 19, 3)]
+    check(warm == sorted(warm, reverse=True) and warm[-1] < 5500, f"warmer tints, lower temperature ({warm})")
+    check(all(2500 <= lights.white_kelvin(h, s) <= 6500 for h in range(0, 361, 10) for s in range(19)),
+          "always what the bulb accepts")
+    switch = lights.WhiteSwitch()
+    flips = [switch.update(s) for s in (30, 14, 11, 14, 16, 13, 17, 19, 16, 13)]
+    check(flips == [False, False, True, True, True, True, True, False, False, False],
+          "a gray at the limit does not flip back and forth")
+
+    def requests(screen, **kw):
+        with lamps(color=screen, **kw) as run:
+            run.wait_sends(3, BULB)
+            return [r for ip, r in Lamp.log if ip == BULB]
+
+    got = requests((200, 200, 200))
+    check(got and all(r["color_temp"] == 6500 and "hue" not in r for r in got), f"a gray screen: white light ({got[-1]})")
+    got = requests((200, 40, 40))
+    check(got and all(r["color_temp"] == 0 for r in got), "a red one: color")
+    got = requests((200, 200, 200), settings_={"natural_whites": False})
+    check(got and all("hue" in r for r in got), "unchecked: as before")
+    config = [fakes.CONFIG[0], {**fakes.CONFIG[1], "type": "Generic"}]
+    got = requests((200, 200, 200), config=config)
+    check(got and all("hue" in r for r in got), "a Generic light: as before (it may have no white LEDs)")
+
+
+def test_health():
+    print("signal and overheating:")
+    check(lights.describe_health("L930 1.2.3.4", lights.Health(-52)) == "L930 1.2.3.4: señal buena (−52 dBm)", "good")
+    check("regular" in lights.describe_health("x", lights.Health(-65)) and
+          "débil" in lights.describe_health("x", lights.Health(-80)), "fair and weak")
+    saved, engine.HEALTH_POLL_S = engine.HEALTH_POLL_S, 0.6
+    news = []
+    try:
+        with lamps(latency=0.05) as run:
+            run.ctl.health_message.connect(lambda text, alert: news.append((text, alert)), fakes.DIRECT)
+            run.wait_sends(1, STRIP, BULB)
+            check(fakes.wait_until(lambda: Lamp.reads >= 6, 4), "read again every so often, with a still picture")
+            Lamp.all[STRIP].update(overheated=True, rssi=-78)
+            ok = fakes.wait_until(lambda: news and news[-1][1], 3)
+            check(ok and "débil" in news[-1][0] and "sobrecalentada" in news[-1][0] and BULB in news[-1][0],
+                  f"news reach the window ({news[-1:]})")
+            time.sleep(1.5)
+            told = run.events.find("sobrecalentando")
+            check(len(told) == 1 and not told[0][2], "one notice, without a blocking window")
+        with lamps(latency=0.05, settings_={"mode": "music"}) as run:
+            check(fakes.wait_until(lambda: Lamp.reads >= 6, 6), "also when the lights are never still")
+    finally:
+        engine.HEALTH_POLL_S = saved
+    Lamp.mute = True
+    try:
+        with lamps() as run:
+            check(run.wait_sends(2, STRIP, BULB), "a light that tells nothing syncs all the same")
+    finally:
+        Lamp.mute = False
+
+
+def test_window():
+    print("window:")
+    path = rel.use_config({"devices": fakes.CONFIG})
+    app = gui.QApplication.instance()
+    win = gui.MainWindow(engine.AmbilightController(), None)
+    try:
+        check(not win.stop_btn.isEnabled(), "Detener is off until something runs")
+        win.controller.started.emit()
+        win.controller.health_message.emit("L930 1.2.3.4: señal buena (−52 dBm)", False)
+        check(win.stop_btn.isEnabled() and win.health_label.text(), "running: it can be pressed, and the signal shows")
+        stops = []
+        win.controller.stop = lambda join=False: (stops.append(join), win.controller.stopped.emit())
+        win.stop_btn.click()
+        check(stops == [False] and not win.stop_btn.isEnabled() and not win.health_label.text(), "pressing it stops the sync")
+        win.max_slider.setValue(40)
+        win.on_stop_box.setCurrentIndex(1)
+        win.on_stop_box.activated.emit(1)
+        win.whites_checkbox.setChecked(False)
+        fakes.wait_until(lambda: app.processEvents() or settings.load_tuning()["max_brightness"] == 40.0, 2)
+        ctl = engine.AmbilightController()
+        check((ctl.max_brightness, ctl.on_stop, ctl.natural_whites) == (40.0, "restore", False),
+              f"the new options are saved ({ctl.max_brightness}, {ctl.on_stop}, {ctl.natural_whites})")
+        with open(path, "w") as f:
+            json.dump({"tuning": {"max_brightness": 0, "on_stop": "explode", "natural_whites": "x"}}, f)
+        t = settings.load_tuning()
+        check((t["max_brightness"], t["on_stop"], t["natural_whites"]) == (10.0, "off", True),
+              "nonsense in the file is corrected")
+    finally:
+        win.close()
+        rel.use_config({"devices": fakes.CONFIG})
+
+
+GROUPS = {"instance": test_instance, "startup": test_startup, "ceiling": test_ceiling, "stop": test_stop,
+          "whites": test_whites, "health": test_health, "window": test_window}
 
 
 def main():

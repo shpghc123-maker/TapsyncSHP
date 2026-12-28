@@ -48,6 +48,7 @@ import letterbox
 from color import (
     COLOR_WEIGHTINGS,
     DARK_BOOST_MAX,
+    MAX_BRIGHTNESS_MIN,
     MIN_BRIGHTNESS_MAX,
     MODE_MUSIC,
     MODE_SOFT,
@@ -66,6 +67,9 @@ from music import (
 from settings import (
     APP_VERSION,
     DEVICE_TYPES,
+    ON_STOP_CHOICES,
+    ON_STOP_OFF,
+    ON_STOP_RESTORE,
     RESPONSE_BALANCED,
     RESPONSE_FAST,
     RESPONSE_SMOOTH,
@@ -207,6 +211,10 @@ assert set(RESPONSE_KEYS) == set(RESPONSES)
 COLOR_OPTIONS = [("Natural", "natural"), ("Vivos", "vivid")]
 COLOR_KEYS = [key for _, key in COLOR_OPTIONS]
 assert set(COLOR_KEYS) == set(COLOR_WEIGHTINGS)
+
+ON_STOP_OPTIONS = [("Apagar las luces", ON_STOP_OFF), ("Dejarlas como estaban", ON_STOP_RESTORE)]
+ON_STOP_KEYS = [key for _, key in ON_STOP_OPTIONS]
+assert set(ON_STOP_KEYS) == set(ON_STOP_CHOICES)
 
 
 class LetterboxDialog(QDialog):
@@ -627,8 +635,41 @@ class MainWindow(QWidget):
         self.boost_slider, self.boost_value = self._brightness_slider(
             "Realce de oscuros:", DARK_BOOST_MAX, self.controller.dark_boost, light_row, 1,
             "Aclara las partes oscuras de la imagen sin cambiar las brillantes. 0 = como siempre.")
+        self.max_slider, self.max_value = self._brightness_slider(
+            "Brillo máximo:", 100, self.controller.max_brightness, light_row, 2,
+            "Tope de brillo de las luces, por ejemplo para la noche. 100 = sin tope.\n"
+            "Baja todo en proporción, en todos los modos. Si queda por debajo del brillo mínimo, manda este.",
+            minimum=MAX_BRIGHTNESS_MIN)
         light_row.setColumnStretch(1, 1)
         layout.addLayout(light_row)
+
+        # What Stop does with the lights + white LEDs of the bulbs
+        lights_row = QHBoxLayout()
+        on_stop_label = QLabel("Al detener:")
+        on_stop_label.setStyleSheet("font-weight: bold;")
+        self.on_stop_box = QComboBox()
+        self.on_stop_box.addItems([label for label, _ in ON_STOP_OPTIONS])
+        self.on_stop_box.setToolTip(
+            "Qué hacer con las luces al detener o salir.\n"
+            "Dejarlas como estaban: vuelven al color, blanco, brillo o efecto que tenían antes de\n"
+            "iniciar (o apagadas, si lo estaban). Un efecto propio creado en la app Tapo puede volver\n"
+            "solo como su color principal."
+        )
+        self.on_stop_box.setCurrentIndex(ON_STOP_KEYS.index(self.controller.on_stop))
+        self.on_stop_box.activated.connect(self._on_on_stop_activated)
+        lights_row.addWidget(on_stop_label)
+        lights_row.addWidget(self.on_stop_box, 1)
+        self.whites_checkbox = QCheckBox("Blancos naturales")
+        self.whites_checkbox.setStyleSheet("color: #111827;")
+        self.whites_checkbox.setToolTip(
+            "Lámparas L530, L535 y L630: los tonos casi grises se muestran con sus LED blancos\n"
+            "(temperatura de color) en vez de mezclar rojo, verde y azul. No afecta a las tiras.\n"
+            "(Modos «Películas» e «Imágenes suaves».)"
+        )
+        self.whites_checkbox.setChecked(self.controller.natural_whites)
+        self.whites_checkbox.toggled.connect(self._on_whites_toggled)
+        lights_row.addWidget(self.whites_checkbox)
+        layout.addLayout(lights_row)
         self._save_light_timer = QTimer(self)
         self._save_light_timer.setSingleShot(True)
         self._save_light_timer.timeout.connect(self._save_brightness_controls)
@@ -655,8 +696,12 @@ class MainWindow(QWidget):
         creds_btn = QPushButton("Credentials")
         creds_btn.clicked.connect(self.open_credentials)
 
-        start_btn = QPushButton("Save && Start")
+        start_btn = QPushButton("Guardar e iniciar")
         start_btn.clicked.connect(self.save_and_start)
+
+        self.stop_btn = QPushButton("Detener")
+        self.stop_btn.setEnabled(False)     # only while running
+        self.stop_btn.clicked.connect(lambda: self.controller.stop())
 
         quit_btn = QPushButton("Quit")
         quit_btn.clicked.connect(self.quit_app)
@@ -668,6 +713,7 @@ class MainWindow(QWidget):
         buttons.addWidget(add_btn)
         buttons.addWidget(creds_btn)
         buttons.addWidget(start_btn)
+        buttons.addWidget(self.stop_btn)
         buttons.addWidget(support_btn)
         buttons.addWidget(quit_btn)
 
@@ -683,6 +729,11 @@ class MainWindow(QWidget):
         self.letterbox_label.setStyleSheet("opacity: 0.9;")
         status_row.addWidget(self.letterbox_label)
         layout.addLayout(status_row)
+        self.health_label = QLabel("")
+        self.health_label.setToolTip("Señal Wi-Fi que recibe cada luz y si avisa que se está sobrecalentando.\n"
+                                     "Con señal débil los cambios tardan más: acercá la luz al router.")
+        self.health_label.setVisible(False)
+        layout.addWidget(self.health_label)
         self._update_letterbox_label()
         self.monitor_box.currentIndexChanged.connect(self._update_letterbox_label)
 
@@ -717,6 +768,7 @@ class MainWindow(QWidget):
         self.controller.stats_message.connect(self.on_stats_message)
         self.controller.crop_message.connect(self.on_crop_message)
         self.controller.capture_message.connect(self.on_capture_message)
+        self.controller.health_message.connect(self.on_health_message)
 
     def apply_glass(self):
         # Transparent OS window, single glass card as the main widget
@@ -759,6 +811,9 @@ class MainWindow(QWidget):
             }
             QPushButton:hover {
                 background-color: #1d4ed8;
+            }
+            QPushButton:disabled {
+                background-color: rgba(55, 65, 110, 70);
             }
             QSlider::groove:horizontal {
                 height: 6px;
@@ -973,11 +1028,11 @@ class MainWindow(QWidget):
         except Exception as e:
             log.warning("Could not save mode: %s", e)
 
-    def _brightness_slider(self, text, maximum, value, grid, row, tooltip):
+    def _brightness_slider(self, text, maximum, value, grid, row, tooltip, minimum=0):
         label = QLabel(text)
         label.setStyleSheet("font-weight: bold;")
         slider = QSlider(Qt.Orientation.Horizontal)
-        slider.setRange(0, int(maximum))
+        slider.setRange(int(minimum), int(maximum))
         slider.setSingleStep(1)
         slider.setPageStep(5)
         slider.setValue(round(value))
@@ -995,14 +1050,16 @@ class MainWindow(QWidget):
     def _update_brightness_labels(self):
         self.min_value.setText(f"{self.min_slider.value()} %")
         self.boost_value.setText(f"{self.boost_slider.value()}")
+        self.max_value.setText(f"{self.max_slider.value()} %")
         # They act on the screen colors: no effect in the music and Christmas modes
         screen = self.controller.mode in (MODE_VIDEO, MODE_SOFT)
-        for w in (self.min_slider, self.boost_slider):
+        for w in (self.min_slider, self.boost_slider, self.whites_checkbox):
             w.setEnabled(screen)
 
     def _on_brightness_changed(self, _value):
         # Applied at once (the senders read it every frame), saved shortly after dragging stops
-        self.controller.set_brightness_controls(self.min_slider.value(), self.boost_slider.value())
+        self.controller.set_brightness_controls(self.min_slider.value(), self.boost_slider.value(),
+                                                self.max_slider.value())
         self._update_brightness_labels()
         self._save_light_timer.start(400)
 
@@ -1010,8 +1067,24 @@ class MainWindow(QWidget):
         try:
             save_tuning_key("min_brightness", float(self.min_slider.value()))
             save_tuning_key("dark_boost", float(self.boost_slider.value()))
+            save_tuning_key("max_brightness", float(self.max_slider.value()))
         except Exception as e:
             log.warning("Could not save brightness controls: %s", e)
+
+    def _on_on_stop_activated(self, index):
+        choice = ON_STOP_KEYS[index]
+        self.controller.set_on_stop(choice)
+        try:
+            save_tuning_key("on_stop", choice)
+        except Exception as e:
+            log.warning("Could not save on_stop: %s", e)
+
+    def _on_whites_toggled(self, checked):
+        self.controller.set_natural_whites(checked)
+        try:
+            save_tuning_key("natural_whites", bool(checked))
+        except Exception as e:
+            log.warning("Could not save natural_whites: %s", e)
 
     def _on_response_activated(self, index):
         response = RESPONSE_KEYS[index]
@@ -1109,11 +1182,14 @@ class MainWindow(QWidget):
 
     def on_started(self):
         self._running = True
+        self.stop_btn.setEnabled(True)
         self._capture_desc = ""
         self.status_label.setText(self._running_status())
 
     def on_stopped(self):
         self._running = False
+        self.stop_btn.setEnabled(False)
+        self.on_health_message("", False)
         self._capture_desc = ""
         if self.status_label.text().startswith("Status: Running"):
             self.status_label.setText("Status: Stopped")
@@ -1128,6 +1204,13 @@ class MainWindow(QWidget):
     def on_crop_message(self, text: str):
         if self._running:
             self.letterbox_label.setText(text)
+
+    def on_health_message(self, text: str, alert: bool):
+        if text and not self._running:
+            return      # late news from a sync that has just been stopped
+        self.health_label.setText(text)
+        self.health_label.setStyleSheet("color: #b91c1c; font-weight: bold;" if alert else "opacity: 0.9;")
+        self.health_label.setVisible(bool(text))
 
     def on_stats_message(self, line: str):
         if self.stats_checkbox.isChecked():
