@@ -356,7 +356,7 @@ class DxgiCapture:
             if not self._trusted:
                 self._context.CopyResource(self._staging, texture)
             if self._shrinker is not None:
-                self._shrinker.submit(texture)
+                self._on_card(self._shrinker.submit, texture)
             del texture
         finally:
             del res
@@ -367,9 +367,23 @@ class DxgiCapture:
             self._read_small()
         return True
 
+    def _on_card(self, work, *args):
+        """Run one step of the shrinking. Until it has worked once, an error only means that this
+        card cannot do it (None: whole pictures are copied); later it is a capture error."""
+        try:
+            return work(*args)
+        except Exception as e:
+            if self._trusted:
+                raise
+            log.warning("The graphics card cannot shrink the picture (%s): copying it whole", e)
+            self._shrinker = None
+            return None
+
     def _read_small(self):
         """Use the picture shrunk by the card, once it has proved to be the same as the whole one."""
-        small = self._shrinker.read()
+        small = self._on_card(self._shrinker.read)
+        if small is None:
+            return
         if not self._trusted:
             same = gpu.same_picture(self._buf, small)
             if same is None:

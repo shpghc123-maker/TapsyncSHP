@@ -112,6 +112,100 @@ def test_lights():
                   f"worst {diff.max():.1f} / 255 ({moved} of {len(diff)} lights clearly different)")
 
 
+def sync(shrink, seconds=4.0):
+    """The app syncing a film with black bars, shown whole or shrunk (after a black start, as when
+    the card's result cannot be checked yet): (texts about the bars, last colors sent)."""
+    from PyQt6.QtCore import Qt
+
+    import engine
+    import gui
+    import settings
+
+    whole = picture(1080, 1920)
+    whole[:138] = whole[-138:] = 0
+    small, black = halved(whole, 2), np.zeros_like(whole)
+    texts, sent, errors = [], [], []
+
+    class Cap:
+        name, fallback_reason, retry_dxgi, output_info, hdr = "dxgi", None, False, "fake", False
+        scale, last_wait_s, t0 = 1, 0.0, time.perf_counter()
+
+        def grab(self, _timeout_ms=0):
+            if time.perf_counter() - self.t0 < 0.5:
+                return black
+            self.scale = 4 if shrink else 1
+            return small if shrink else whole
+
+        def size(self):
+            return 1920, 1080
+
+        def close(self):
+            pass
+
+    class Strip:
+        async def on(self):
+            pass
+
+        off = refresh_session = on
+
+        async def set_segment_effect(self, effect):
+            sent.append(np.array([as_rgb(st) for st in effect.states]))
+
+    class Client:
+        def __init__(self, *_):
+            pass
+
+        async def l930(self, _ip):
+            return Strip()
+
+    mapping = [{"start": 0, "end": 19, "edge": "bottom"}, {"start": 20, "end": 29, "edge": "right"},
+               {"start": 30, "end": 49, "edge": "top"}]
+    saved = engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning
+    engine.ApiClient, engine.get_credentials = Client, lambda: ("a@b.c", "fake")
+    settings.capture.create_capture = lambda *_: Cap()
+    engine.load_tuning = lambda: dict(settings.DEFAULT_TUNING)
+    app = gui.QApplication.instance() or gui.QApplication([])  # noqa: F841
+    try:
+        ctl = engine.AmbilightController()
+        ctl.crop_message.connect(texts.append, Qt.ConnectionType.DirectConnection)
+        ctl.status_message.connect(lambda t, bad: errors.append(t) if bad else None, Qt.ConnectionType.DirectConnection)
+        ctl.set_letterbox({"mode": letterbox.MODE_AUTO})
+        ctl.start([{"ip": "10.0.0.1", "type": "L930", "edge": "all", "mappings": mapping}])
+        time.sleep(seconds)
+        colors = sent[-1] if sent else None
+        ctl.stop(join=True)
+    finally:
+        engine.ApiClient, settings.capture.create_capture, engine.get_credentials, engine.load_tuning = saved
+    return texts, colors, errors
+
+
+def test_app():
+    print("the app, with whole and with shrunk pictures:")
+    (texts0, colors0, errors0), (texts1, colors1, errors1) = sync(False), sync(True)
+    check(not errors0 and not errors1 and colors0 is not None and colors1 is not None, "both sync, with no errors")
+    check(texts0[-1] == texts1[-1] and "12.8 %" in texts1[-1], f"the same black bars are found ({texts1[-1].split('%')[0]}%)")
+    diff = np.abs(colors0 - colors1)
+    check(diff.mean() < 3 and (diff.max(axis=1) > 25).sum() <= 2,
+          f"the strip gets the same colors (mean difference {diff.mean():.2f}, worst {diff.max():.1f} / 255)")
+
+
+def test_errors():
+    print("a card that cannot do it:")
+
+    def broken(*_):
+        raise OSError("not supported")
+
+    cap = capture.DxgiCapture()
+    cap._shrinker = object()
+    check(cap._on_card(broken) is None and cap._shrinker is None, "an error at the start: whole pictures from then on")
+    cap._trusted = True
+    try:
+        cap._on_card(broken)
+        check(False, "a later error is a capture error")
+    except OSError:
+        check(True, "a later error is a capture error (the engine opens the capture again)")
+
+
 class _SubresourceData(ctypes.Structure):
     _fields_ = [("mem", ctypes.c_void_p), ("pitch", ctypes.c_uint), ("slice", ctypes.c_uint)]
 
@@ -312,6 +406,8 @@ def test_live():
 def main():
     test_sizes()
     test_lights()
+    test_app()
+    test_errors()
     test_shrink()
     if "--live" in sys.argv:
         test_card()
