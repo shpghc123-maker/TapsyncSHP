@@ -8,6 +8,7 @@ import logging.handlers
 import os
 import sys
 import threading
+import time
 
 from dotenv import load_dotenv
 
@@ -70,8 +71,15 @@ LOG_BACKUP_COUNT = 2  # tapsyncshp.log + .1 + .2 -> at most 3 files of 1 MB
 
 log = logging.getLogger("tapsyncshp")
 
+
+def load_env_file(override=True):
+    """Load the saved credentials into the environment, exactly as written (a password
+    may contain "${...}", which dotenv would otherwise expand)."""
+    load_dotenv(_runtime_path(".env"), override=override, interpolate=False)
+
+
 # Initial load of .env if present
-load_dotenv(_runtime_path(".env"))
+load_env_file(override=False)
 
 
 # -----------------------------
@@ -183,27 +191,69 @@ DEFAULT_CONFIG = {
 }
 
 
+# Held during every read and every read-change-write: the GUI and the sync thread both save
+_config_lock = threading.RLock()
+BACKUP_SUFFIX = ".bak"     # copy of the last saved config, used if the file gets damaged
+REPLACE_TRIES = 5          # Windows refuses to replace a file that an antivirus or indexer
+REPLACE_WAIT_S = 0.05      # has open at that moment
+
+
+def _load_json(path):
+    """Config dict stored in ``path``; raises OSError / ValueError if there is none."""
+    with open(path, "r") as f:
+        data = json.load(f)
+    if isinstance(data, list):
+        return {"devices": data}    # original format: a flat list of devices
+    if not isinstance(data, dict):
+        raise ValueError("not a TapsyncSHP config")  # noqa: TRY004 - handled like invalid JSON
+    return data
+
+
 def _read_config():
-    """Raw config dict ({} if missing or unreadable).
+    """Raw config dict ({} if missing). If it is damaged, its backup copy is used instead.
 
     The original format (a flat list of devices) is returned as {"devices": [...]}.
     """
-    try:
-        with open(CONFIG_FILE, "r") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as e:
-        log.warning("Could not read %s: %s", CONFIG_FILE, e)
-        return {}
-    if isinstance(data, list):
-        return {"devices": data}
-    return data if isinstance(data, dict) else {}
+    with _config_lock:
+        try:
+            return _load_json(CONFIG_FILE)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            log.warning("Could not read %s: %s", CONFIG_FILE, e)
+        try:
+            data = _load_json(CONFIG_FILE + BACKUP_SUFFIX)
+        except (OSError, ValueError):
+            return {}
+        log.warning("Using the backup copy %s", CONFIG_FILE + BACKUP_SUFFIX)
+        return data
+
+
+def _replace_file(path, text):
+    """Write ``path`` in one step: it always holds the old or the new text, never a part."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(1, REPLACE_TRIES + 1):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == REPLACE_TRIES:
+                raise
+            time.sleep(REPLACE_WAIT_S)
 
 
 def _write_config(data):
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(data, f, indent=4)
+    text = json.dumps(data, indent=4)   # before touching the files: it may fail
+    with _config_lock:
+        _replace_file(CONFIG_FILE, text)
+        try:
+            _replace_file(CONFIG_FILE + BACKUP_SUFFIX, text)
+        except OSError as e:
+            log.warning("Could not save the backup copy of %s: %s", CONFIG_FILE, e)
 
 
 def _clean_devices(raw):
@@ -238,38 +288,44 @@ def _clean_devices(raw):
     return cleaned
 
 
+def _update_devices(change):
+    """Apply ``change(device dict) -> bool`` to every saved device; saves (and returns True)
+    if any of them changed."""
+    with _config_lock:
+        data = _read_config()
+        devices = data.get("devices")
+        if not isinstance(devices, list):
+            return False
+        changed = [change(d) for d in devices if isinstance(d, dict)]
+        if any(changed):
+            _write_config(data)
+        return any(changed)
+
+
 def update_device_address(mac, ip):
     """Persist a device's new IP (found by its MAC); returns True if the config changed."""
     mac = discovery.normalize_mac(mac)
-    data = _read_config()
-    devices = data.get("devices")
-    if not mac or not isinstance(devices, list):
-        return False
-    changed = False
-    for d in devices:
-        if isinstance(d, dict) and discovery.normalize_mac(d.get("mac")) == mac and d.get("ip") != ip:
-            d["ip"] = ip
-            changed = True
-    if changed:
-        _write_config(data)
-    return changed
+
+    def change(d):
+        if discovery.normalize_mac(d.get("mac")) != mac or d.get("ip") == ip:
+            return False
+        d["ip"] = ip
+        return True
+
+    return bool(mac) and _update_devices(change)
 
 
 def remember_device_mac(ip, mac):
     """Store the MAC of the configured device at `ip` (learned by discovery); True if it changed."""
     mac = discovery.normalize_mac(mac)
-    data = _read_config()
-    devices = data.get("devices")
-    if not mac or not isinstance(devices, list):
-        return False
-    changed = False
-    for d in devices:
-        if isinstance(d, dict) and d.get("ip") == ip and discovery.normalize_mac(d.get("mac")) != mac:
-            d["mac"] = mac
-            changed = True
-    if changed:
-        _write_config(data)
-    return changed
+
+    def change(d):
+        if d.get("ip") != ip or discovery.normalize_mac(d.get("mac")) == mac:
+            return False
+        d["mac"] = mac
+        return True
+
+    return bool(mac) and _update_devices(change)
 
 
 def load_config():
@@ -362,30 +418,32 @@ def load_capture():
 
 def save_config(devices, monitor_index=0, show_stats=None, letterbox_cfg=None, capture_mode=None):
     """Write devices/monitor (and optionally the UI options); other saved keys such as "tuning" are kept."""
-    data = _read_config()
-    if show_stats is None:
-        show_stats = load_show_stats()
-    if letterbox_cfg is None:
-        letterbox_cfg = load_letterbox()
-    if capture_mode is None:
-        capture_mode = load_capture()
-    data.update({
-        "monitor": monitor_index,
-        "devices": devices,
-        "show_stats": bool(show_stats),
-        "letterbox": letterbox.normalize_config(letterbox_cfg),
-        "capture": capture.normalize_capture(capture_mode),
-    })
-    _write_config(data)
+    with _config_lock:
+        data = _read_config()
+        if show_stats is None:
+            show_stats = load_show_stats()
+        if letterbox_cfg is None:
+            letterbox_cfg = load_letterbox()
+        if capture_mode is None:
+            capture_mode = load_capture()
+        data.update({
+            "monitor": monitor_index,
+            "devices": devices,
+            "show_stats": bool(show_stats),
+            "letterbox": letterbox.normalize_config(letterbox_cfg),
+            "capture": capture.normalize_capture(capture_mode),
+        })
+        _write_config(data)
 
 
 def _update_config_key(key, value):
     """Persist a single top-level key, keeping the rest of the config intact."""
-    data = _read_config()
-    data.setdefault("monitor", DEFAULT_CONFIG["monitor"])
-    data.setdefault("devices", [])
-    data[key] = value
-    _write_config(data)
+    with _config_lock:
+        data = _read_config()
+        data.setdefault("monitor", DEFAULT_CONFIG["monitor"])
+        data.setdefault("devices", [])
+        data[key] = value
+        _write_config(data)
 
 
 def save_show_stats(show_stats):
@@ -405,23 +463,20 @@ def save_capture(capture_mode):
 
 def save_smoothing(level):
     """Persist only tuning["smoothing"], keeping the other tuning fields and config intact."""
-    tuning = dict(_read_tuning_raw() or {})
-    tuning["smoothing"] = normalize_smoothing(level)
-    _update_config_key("tuning", tuning)
+    save_tuning_key("smoothing", normalize_smoothing(level))
 
 
 def save_tuning_key(key, value):
     """Persist one tuning field, keeping the other tuning fields and config intact."""
-    tuning = dict(_read_tuning_raw() or {})
-    tuning[key] = value
-    _update_config_key("tuning", tuning)
+    with _config_lock:
+        tuning = dict(_read_tuning_raw() or {})
+        tuning[key] = value
+        _update_config_key("tuning", tuning)
 
 
 def save_mode(mode):
     """Persist only tuning["mode"], keeping the other tuning fields and config intact."""
-    tuning = dict(_read_tuning_raw() or {})
-    tuning["mode"] = normalize_mode(mode)
-    _update_config_key("tuning", tuning)
+    save_tuning_key("mode", normalize_mode(mode))
 
 
 def _clean_mappings(raw, total):
@@ -472,17 +527,21 @@ def get_credentials():
     return email, password
 
 
+def _env_quote(value):
+    """Value for a .env line that is read back unchanged, whatever it contains."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
 def write_env_file(email, password):
     """Write .env file and update environment variables."""
-    content = f"TAPO_USERNAME={email}\nTAPO_PASSWORD={password}\n"
-    env_path = _runtime_path(".env")
-    with open(env_path, "w", encoding="utf-8") as f:
+    content = f"TAPO_USERNAME={_env_quote(email)}\nTAPO_PASSWORD={_env_quote(password)}\n"
+    with open(_runtime_path(".env"), "w", encoding="utf-8") as f:
         f.write(content)
 
     # Reload into process environment
     os.environ["TAPO_USERNAME"] = email
     os.environ["TAPO_PASSWORD"] = password
-    load_dotenv(env_path, override=True)
+    load_env_file()
 
 
 def credentials_exist():

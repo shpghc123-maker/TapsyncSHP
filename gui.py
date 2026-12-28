@@ -649,7 +649,7 @@ class MainWindow(QWidget):
 
         buttons = QHBoxLayout()
         add_btn = QPushButton("Add Device")
-        add_btn.clicked.connect(self.add_row)
+        add_btn.clicked.connect(lambda: self.add_row())  # clicked() sends a bool: not an IP
 
         creds_btn = QPushButton("Credentials")
         creds_btn.clicked.connect(self.open_credentials)

@@ -80,6 +80,8 @@ target/
 # Jupyter Notebook
 .ipynb_checkpoints
 tapo_devices.json
+tapo_devices.json.bak
+tapo_devices.json.tmp
 # IPython
 profile_default/
 ipython_config.py

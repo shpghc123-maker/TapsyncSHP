@@ -13,7 +13,6 @@ import threading
 import time
 
 import numpy as np
-from dotenv import load_dotenv
 from PyQt6.QtCore import QObject, pyqtSignal
 from tapo import ApiClient
 from tapo.requests import (
@@ -68,10 +67,10 @@ from settings import (
     RESPONSE_FAST,
     STRIP_SEGMENTS,
     ZONE_DEVICE_TYPES,
-    _runtime_path,
     debug_env_enabled,
     get_credentials,
     load_capture,
+    load_env_file,
     load_letterbox,
     load_show_stats,
     load_tuning,
@@ -336,6 +335,8 @@ DXGI_RETRY_MAX_SECONDS = 60.0  # ... up to this interval
 ALL_DEVICES_LOST_S = 20.0    # every device without a successful send this long -> stop and warn
 DEVICE_LOST_S = 20.0         # one device without a successful send this long -> non-blocking notice
 DEVICE_RETRY_S = 2.0         # retry interval for a device that keeps failing
+SUSPEND_GAP_S = 5.0          # the supervisor (0.1 s steps) not running this long = PC suspended
+XMAS_POLL_S = 0.1            # pace at which the paused capture looks for a mode change
 DISCOVERY_TIMEOUT_S = 3      # LAN broadcast to find devices whose IP changed (by MAC)
 DISCOVERY_MIN_GAP_S = 20.0   # a failing device searches the network at most this often
 DEVICE_CONNECT_TIMEOUT_S = 10.0  # cap for one reconnect attempt (tapo's own default is 30 s)
@@ -382,15 +383,21 @@ def is_session_error(err):
     return "SessionTimeout" in text or "403" in text
 
 
+def is_login_error(err):
+    """True when the device answered but rejected the email / password: retrying is useless."""
+    text = str(err)
+    return "Unauthorized" in text or "InvalidCredentials" in text
+
+
 async def turn_off_devices(devices):
-    """Switch every device off concurrently; failures/timeouts of one don't affect the others."""
+    """Switch every connected device off concurrently; failures/timeouts of one don't affect the others."""
     async def off(entry):
         try:
             await asyncio.wait_for(entry["dev"].off(), DEVICE_OFF_TIMEOUT_S)
         except Exception as e:
             log.warning("Could not turn off %s: %s", entry["ip"], error_text(e))
 
-    await asyncio.gather(*(off(entry) for entry in devices))
+    await asyncio.gather(*(off(entry) for entry in devices if entry["dev"] is not None))
 
 
 RAMP_HUE_EPS = 1.0   # skip thresholds while the smoother is ramping (deg / %)
@@ -495,11 +502,12 @@ class LatestFrame:
     """
 
     def __init__(self, history_s=0.0):
-        self._cond = threading.Condition()
+        self._cond = threading.Condition()    # reentrant: pause() publishes
         self._version = 0
         self._data = None
         self._taken = True
         self._closed = False
+        self.paused = False   # capture paused: the newest frame is not what the screen shows
         self._wakers = []   # (loop, asyncio.Event) of asyncio consumers
         self._history_s = float(history_s)
         self._history = collections.deque()   # (version, data, publish time)
@@ -530,9 +538,18 @@ class LatestFrame:
                 while self._history and now - self._history[0][2] > self._history_s:
                     self._history.popleft()
             self._taken = False
+            self.paused = False
             self._cond.notify_all()
             self._wake()
             return dropped_prev
+
+    def pause(self, placeholder):
+        """The screen is not being captured. Consumers that need a frame to work at all get
+        ``placeholder()`` if there was none yet."""
+        with self._cond:
+            if self._data is None:
+                self.publish(placeholder())
+            self.paused = True
 
     def recent_since(self, version):
         """[(version, data), ...] of the kept frames newer than ``version``, oldest first."""
@@ -713,7 +730,7 @@ class AmbilightController(QObject):
 
     async def _run(self, config, stop_event, monitor_index=0):
         # Reload env in case it changed
-        load_dotenv(_runtime_path(".env"), override=True)
+        load_env_file()
         email, password = get_credentials()
         if not email or not password:
             msg = "Missing Tapo credentials. Open “Credentials” and add your Tapo account."
@@ -727,8 +744,8 @@ class AmbilightController(QObject):
             self.status_message.emit(msg, True)
             return
 
-        devices = []
-        failed_ips = []
+        devices = []        # "dev" is None while a device has not been reached yet
+        rejected_ips = []   # refused the login: not retried
 
         # Network search, shared by every device and done at most once per DISCOVERY_MIN_GAP_S
         disc_lock = asyncio.Lock()
@@ -783,6 +800,7 @@ class AmbilightController(QObject):
             if not ip and not mac:
                 continue
 
+            dev = None
             try:
                 try:
                     if not ip:
@@ -796,13 +814,7 @@ class AmbilightController(QObject):
                     dev = await asyncio.wait_for(connect_device(client, typ, found.ip), DEVICE_CONNECT_TIMEOUT_S)
                     moved(mac, ip, found.ip)
                     ip = d["ip"] = found.ip
-                total_segments = STRIP_SEGMENTS.get(typ, 0)
                 bulb_edge = d.get("edge", "all")
-                devices.append({
-                    "dev": dev, "type": typ, "ip": ip, "mac": mac,
-                    "mappings": mappings, "total_segments": total_segments,
-                    "edge": bulb_edge,
-                })
                 if mappings:
                     n_mapped = sum(m.get("end", 0) - m.get("start", 0) + 1 for m in mappings)
                     log.info("Connected: %s (%s, %d mapped segments)", ip, typ, n_mapped)
@@ -811,26 +823,42 @@ class AmbilightController(QObject):
 
             except Exception as e:
                 log.warning("Failed to connect %s (%s): %s", ip, typ, error_text(e))
-                failed_ips.append(ip)
+                if is_login_error(e):
+                    rejected_ips.append(ip)
+                    continue
+            # Unreachable ones (off, Wi-Fi not ready yet...) stay in: their sender keeps trying
+            devices.append({
+                "dev": dev, "type": typ, "ip": ip, "mac": mac,
+                "mappings": mappings, "total_segments": STRIP_SEGMENTS.get(typ, 0),
+                "edge": d.get("edge", "all"),
+            })
 
         if stop_event.is_set():
             await turn_off_devices(devices)
             return
 
-        if failed_ips and devices:
-            msg = (
-                "Some devices could not be reached:\n"
-                + "\n".join(f" - {ip}" for ip in failed_ips)
-                + "\n\nCheck their IPs, models, and that they are powered on."
-            )
+        def none_connected(ips):
+            msg = "No devices connected. Check IPs, models, Wi-Fi, and that the devices are online."
+            if rejected_ips:
+                msg += "\nAlso check the email and password in Credentials: the login was rejected."
+            if ips:
+                msg += "\n\nFailed IPs:\n" + "\n".join(f" - {ip}" for ip in ips)
             self.status_message.emit(msg, True)
 
         if not devices:
-            msg = "No devices connected. Check IPs, models, Wi-Fi, and that the devices are online."
-            if failed_ips:
-                msg += "\n\nFailed IPs:\n" + "\n".join(f" - {ip}" for ip in failed_ips)
-            self.status_message.emit(msg, True)
+            none_connected(rejected_ips)
             return
+
+        if rejected_ips:
+            msg = (
+                "Some devices rejected the login:\n"
+                + "\n".join(f" - {ip}" for ip in rejected_ips)
+                + "\n\nCheck the email and password in Credentials."
+            )
+            self.status_message.emit(msg, True)
+        missing = [entry["ip"] or entry["mac"] for entry in devices if entry["dev"] is None]
+        if missing:
+            self.status_message.emit(f"Not reachable yet, retrying: {', '.join(missing)}", False)
 
         log.info("TapsyncSHP running with devices:")
         for d in config:
@@ -940,9 +968,10 @@ class AmbilightController(QObject):
             """
             entry = devices[idx]
             ip = entry["ip"]
-            entry["failures"] = 0  # consecutive failed attempts; only a successful send resets it
-            needs_reconnect = False
-            retry_at = 0.0         # while failing, next attempt not before this
+            needs_reconnect = entry["dev"] is None     # not reached at start: keep trying
+            # Consecutive failed attempts; only a successful send resets it
+            entry["failures"] = 1 if needs_reconnect else 0
+            retry_at = perf() + DEVICE_RETRY_S if needs_reconnect else 0.0  # next attempt not before this
             seen = -1
             latest = None       # newest FrameColors received
             last_sent = None    # (values, off) of the last successful send (None = force)
@@ -1016,6 +1045,8 @@ class AmbilightController(QObject):
 
                 if entry["failures"] and perf() < retry_at:
                     continue
+                if bus.paused and self.mode != MODE_XMAS:
+                    continue    # just left the Christmas mode: wait for the screen as it is now
                 if needs_reconnect:
                     # Full reconnect (new handshake + on), e.g. after the bulb lost power
                     try:
@@ -1165,7 +1196,7 @@ class AmbilightController(QObject):
                     transition = 0 if cut_pending or tau <= 0.0 else transition_ms
                 make_request = build_payload(entry, idx, *vec, transition)
                 t0 = perf()
-                age_ms = (t0 - colors.captured_at) * 1000.0
+                age_ms = None if festive else (t0 - colors.captured_at) * 1000.0
                 if urgent_since is not None:
                     stats.add_urgent_wait((t0 - urgent_since) * 1000.0)
                     urgent_since = None
@@ -1207,11 +1238,21 @@ class AmbilightController(QObject):
 
         try:
             # Supervisor: stats reporting + lost-control detection
+            last_tick = perf()
             while not stop_event.is_set():
                 await asyncio.sleep(0.1)
                 now = perf()
+                gap, last_tick = now - last_tick, now
+                if gap > SUSPEND_GAP_S:
+                    # The clock ran on while the PC slept, but nobody could send: don't count it
+                    log.info("Resuming after %.0f s suspended", gap)
+                    last_ok[:] = [min(now, t + gap) for t in last_ok]
 
                 if all(now - t > ALL_DEVICES_LOST_S for t in last_ok):
+                    if all(entry["dev"] is None for entry in devices):
+                        log.warning("No device answered in %.0f s", ALL_DEVICES_LOST_S)
+                        none_connected([entry["ip"] or entry["mac"] for entry in devices] + rejected_ips)
+                        break
                     msg = (
                         "TapsyncSHP lost control of all devices.\n\n"
                         "This usually means:\n"
@@ -1316,8 +1357,22 @@ class AmbilightController(QObject):
                     log.debug("Closing %s capture failed: %s", cap.name, e)
             cap = None
 
+        def blank_frame():
+            shape = (90, 160, 3)
+            return SamplingPlan(shape, plans).compute(np.zeros(shape, dtype=np.uint8), 0, perf())
+
+        resuming = False         # the capture was paused: publish the picture even if it is still
+
         while not stop_event.is_set():
             try:
+                if self.mode == MODE_XMAS:
+                    # Christmas lights ignore the screen. The backend stays open, so leaving
+                    # this mode does not have to wait for it.
+                    if not bus.paused:
+                        bus.pause(blank_frame)
+                    resuming = True
+                    stop_event.wait(XMAS_POLL_S)
+                    continue
                 gen_c, capture_mode = self._capture_snapshot()
                 if cap is not None and gen_c != cap_gen:
                     close_capture()
@@ -1357,7 +1412,8 @@ class AmbilightController(QObject):
                 waited = getattr(cap, "last_wait_s", 0.0)
                 if img is None:
                     # Static screen: nothing to recompute, unless the black-bar config changed
-                    if last_img is None or self._letterbox_snapshot()[0] == crop_gen:
+                    # or the picture was not published because the capture was paused
+                    if last_img is None or (not resuming and self._letterbox_snapshot()[0] == crop_gen):
                         stats.add_idle()
                         # Pointer-only updates return at once: don't spin on mouse moves
                         pause = IDLE_PAUSE_S if cap.name == capture.CAPTURE_DXGI else idle_sleep
@@ -1365,6 +1421,7 @@ class AmbilightController(QObject):
                         continue
                     img = last_img
                 last_img = img
+                resuming = False
 
                 img_h, img_w = img.shape[:2]
                 gen, lb_cfg = self._letterbox_snapshot()

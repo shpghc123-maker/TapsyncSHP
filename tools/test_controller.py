@@ -245,7 +245,9 @@ def run_config_checks(tmp):
 
     with open(path, "w") as f:
         f.write("{ not json")
-    check(settings.load_config() == ([], 0), "corrupt file -> empty config")
+    check(settings.load_config()[0][0]["ip"] == "1.2.3.4", "corrupt file -> its backup copy")
+    os.remove(path + settings.BACKUP_SUFFIX)
+    check(settings.load_config() == ([], 0), "corrupt file without a backup -> empty config")
 
 
 def run_connect_checks():

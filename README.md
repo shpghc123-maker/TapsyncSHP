@@ -36,7 +36,7 @@ TapsyncSHP is a modified and extended version of [TapoSync](https://github.com/P
 - **HDR aware** — with Windows HDR on, the desktop is captured in 16-bit (scRGB) and converted with Windows' own SDR white level, so colors are not washed out
 - **Strip zones** — map strip segments to the screen borders, center lines or 12 vertical columns (zigzag walls), with named profiles
 - **Music and Christmas modes** — a graphic equalizer and beat effects from whatever the PC plays, or Christmas light scenes
-- **Smart failure recovery** — each device is retried on its own (session refresh or full reconnect every 2 s) with a non-blocking notice after 20 s without response; only when every device has been unreachable for 20 s does TapsyncSHP stop and warn
+- **Smart failure recovery** — each device is retried on its own (session refresh or full reconnect every 2 s) with a non-blocking notice after 20 s without response; only when every device has been unreachable for 20 s does TapsyncSHP stop and warn. Lights that are off when the sync starts join when they come back, and suspending the PC does not stop the sync
 - **Installer or portable** — per-user installer (no admin rights) or a portable folder
 - **Zero telemetry** — no cloud, no analytics, no network calls beyond your local Wi-Fi
 
@@ -63,7 +63,7 @@ No Python needed. Windows may show a SmartScreen warning because the exe is not 
 
 **Música (ecualizador gráfico):** the third **Modo** follows the music the PC is playing (any app: Spotify, YouTube, VirtualDJ…), captured straight from the default sound output through WASAPI loopback — no microphone, no extra drivers. The sound is analyzed 100 times per second into 16 frequency bands (40 Hz – 16 kHz) with automatic gain, a bass-onset beat detector and a tempo (BPM) tracker. Effects (**Efecto**), modeled on the most used audio-reactive LED designs (WLED sound-reactive and scottlawsonbc/audio-reactive-led-strip): *Ecualizador* (one bar per band, bass in the middle), *Vúmetro con gravedad*, *Energía desde el centro*, *Ondas desde el centro*, *Pulso al ritmo* and *Pantalla al ritmo* (the screen colors pumped by the music). **Paleta**: rainbow, fire, ocean, neon, sunset or the screen's own colors. An L930 takes ~4 updates per second, so beat effects are drawn for the moment the strip will actually change (`music_lead`, a share of the measured send time), using the predicted beat. `python tools/test_music.py` checks the analysis, every effect and the sender with synthetic music.
 
-**Navidad:** the fourth **Modo** turns the lights into Christmas lights, independent of the screen. Pick the scene in **Efecto**: classic tree of big C9 bulbs, warm-white fairy lights, red and white twinkles over holly green, candy cane, red/white/green garland chase, falling snow, fireplace, or a show that cycles through all of them. Every light keeps its own clock and color (as in Mark Kriegsman's TwinkleFOX for FastLED) and warm bulbs turn redder as they dim, like incandescent ones.
+**Navidad:** the fourth **Modo** turns the lights into Christmas lights, independent of the screen. Pick the scene in **Efecto**: classic tree of big C9 bulbs, warm-white fairy lights, red and white twinkles over holly green, candy cane, red/white/green garland chase, falling snow, fireplace, or a show that cycles through all of them. Every light keeps its own clock and color (as in Mark Kriegsman's TwinkleFOX for FastLED) and warm bulbs turn redder as they dim, like incandescent ones. The screen is not captured in this mode.
 
 **Center lines:** besides the four screen borders, strip segments can be mapped to **H Center** (a horizontal line through the middle of the picture, `"center"` in the config) or **V Center** (a vertical one, `"vcenter"`), in Map Zones.
 
@@ -92,7 +92,7 @@ In the test video (slow changes, a cut every ~3 s, 395 ms writes) the strip was 
 
 **Statistics:** the **Mostrar estadísticas** checkbox shows a one-line timing summary in the window and logs it about once per second as `[stats]` (capture backend, FPS, capture/compute p50/p95, send time and rate per device, frame age, dropped/skipped frames, errors). It is on by default when running from source and off in the exe.
 
-**Device problems:** if one device stops answering (unplugged, out of Wi-Fi range), the others keep syncing; after 20 s a non-blocking notice "Device 192.168.1.40 not responding; retrying…" is shown and TapsyncSHP keeps retrying every 2 s (with a full reconnect), switching it back on by itself when it returns. Only when **all** devices have had no successful update for 20 s does TapsyncSHP stop and show "TapsyncSHP lost control of all devices…". On Stop/Quit every device is switched off (at most 3 s each, in parallel).
+**Device problems:** if one device stops answering (unplugged, out of Wi-Fi range), the others keep syncing; after 20 s a non-blocking notice "Device 192.168.1.40 not responding; retrying…" is shown and TapsyncSHP keeps retrying every 2 s (with a full reconnect), switching it back on by itself when it returns. The same goes for a device that does not answer when the sync starts, except when it rejects the login: that is reported at once and not retried. Time the PC spends suspended does not count towards the 20 s. Only when **all** devices have had no successful update for 20 s does TapsyncSHP stop and show "TapsyncSHP lost control of all devices…". On Stop/Quit every device is switched off (at most 3 s each, in parallel).
 
 TapsyncSHP stores these files next to the executable:
 
@@ -100,6 +100,7 @@ TapsyncSHP stores these files next to the executable:
 |---|---|
 | `.env` | Tapo credentials (local only, never uploaded) |
 | `tapo_devices.json` | Device and display configuration plus the options above (see below) |
+| `tapo_devices.json.bak` | Copy of the last saved configuration, used by itself if the file above is damaged (e.g. a mistake when editing it by hand) |
 | `tapsyncshp.log` | Only in the exe (no console): rotating log, max 1 MB × 3 files (`tapsyncshp.log`, `.1`, `.2`) |
 
 `tapo_devices.json` keys (every key is optional; missing keys use the default, and files from older versions — just `monitor` + `devices`, or even the original flat list of devices — still load):
@@ -213,6 +214,7 @@ python tools/test_controller.py     # Start/Stop cycles, device outage/reconnect
 python tools/compare_color.py       # color algorithm vs. the original one
 python tools/test_zigzag_color.py   # 12-column colors, "Vivos" and "Retener destellos" (fake strip)
 python tools/test_response.py       # "Respuesta": channel busy time and cut delay (fake strip)
+python tools/test_reliability.py    # suspend, damaged config, lights missing at start, passwords (fake lights)
 ```
 
 ### Automated Releases
