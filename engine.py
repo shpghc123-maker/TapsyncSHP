@@ -51,6 +51,7 @@ from color import (
     boost_dark,
     device_rows,
     downsample_area,
+    factor_for_scaled,
     lift_floor,
     normalize_color_weighting,
     normalize_mode,
@@ -1533,12 +1534,13 @@ class AmbilightController(QObject):
                 resuming = False
 
                 img_h, img_w = img.shape[:2]
+                scale = getattr(cap, "scale", 1)    # times smaller than the screen
                 gen, lb_cfg = self._letterbox_snapshot()
                 crop_changed = False
                 if gen != crop_gen or img.shape != crop_shape:
                     if lb_cfg["mode"] == letterbox.MODE_AUTO:
                         tracker = letterbox.LetterboxTracker(img_w, img_h)
-                        det_factor = reduction_factor(img_h, img_w)
+                        det_factor = reduction_factor(img_h, img_w, factor_for_scaled(img_h, img_w, scale))
                         fracs = tracker.crop_frac
                     else:
                         tracker = None
@@ -1553,18 +1555,22 @@ class AmbilightController(QObject):
                     cell = det_factor * det_factor
                     coverage = (small.shape[0] * cell / img_h, small.shape[1] * cell / img_w)
                     if tracker.update(small, t_cap, coverage):
-                        new_crop = letterbox.crop_px(tracker.crop_frac, img_w, img_h)
+                        fracs = tracker.crop_frac
+                        new_crop = letterbox.crop_px(fracs, img_w, img_h)
                         crop_changed = crop_changed or new_crop != crop
                         crop = new_crop
                 if crop_changed:
-                    applied = letterbox.crop_fracs(crop, img_w, img_h)
+                    # What is shown: as it is on the screen, not rounded to a shrunk picture
+                    whole = cap.size() if scale > 1 else (img_w, img_h)
+                    applied = letterbox.crop_fracs(letterbox.crop_px(fracs, *whole), *whole)
                     self._set_applied_fracs(applied)
-                    self.crop_message.emit(letterbox.describe(applied, lb_cfg["mode"], (img_w, img_h)))
+                    self.crop_message.emit(letterbox.describe(applied, lb_cfg["mode"], whole))
                 if crop != letterbox.NO_CROP:
                     t, b, l, r = crop
                     img = img[t:img_h - b, l:img_w - r]
                 if sampling is None or not sampling.matches(img.shape):
-                    sampling = SamplingPlan(img.shape, plans, spread=spread, **(column_filters or {}))
+                    sampling = SamplingPlan(img.shape, plans, spread=spread, **(column_filters or {}),
+                                            downsample=factor_for_scaled(img_h, img_w, scale))
                 sampling.vivid = self.color_weighting == COLOR_VIVID
                 version += 1
                 colors = jumps.update(sampling.compute(img, version, t_cap))

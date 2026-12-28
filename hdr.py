@@ -240,9 +240,10 @@ class HdrConverter:
         k = sample_stride(width)
         return -(-height // k), -(-width // k)
 
-    def convert(self, frame: np.ndarray) -> np.ndarray:
-        """frame: (H, W, >=3) float16 RGB(A) -> (H/k, W/k, 3) uint8 sRGB (a reused buffer)."""
-        k = sample_stride(frame.shape[1])
+    def convert(self, frame: np.ndarray, stride: int | None = None) -> np.ndarray:
+        """frame: (H, W, >=3) float16 RGB(A) -> (H/k, W/k, 3) uint8 sRGB (a reused buffer).
+        k = ``stride`` (1 for a frame already shrunk), by default sample_stride(W)."""
+        k = stride or sample_stride(frame.shape[1])
         bits = np.ascontiguousarray(frame[::k, ::k, :3]).view(np.uint16)
         rgb = self._linear[bits]                                   # (h, w, 3) float32 linear
         # (max over the last axis by hand: ~10x faster than rgb.max(axis=2))

@@ -31,6 +31,7 @@ from typing import Protocol
 import mss
 import numpy as np
 
+import gpu
 import hdr
 
 _MSS = getattr(mss, "MSS", mss.mss)  # mss >= 10 deprecates mss.mss
@@ -186,9 +187,14 @@ def _hresult(err) -> int:
 class DxgiCapture:
     name = CAPTURE_DXGI
 
-    def __init__(self, first_frame_timeout: float = DXGI_FIRST_FRAME_TIMEOUT, force_hdr: bool = False):
+    def __init__(self, first_frame_timeout: float = DXGI_FIRST_FRAME_TIMEOUT, force_hdr: bool = False,
+                 shrink: bool = True):
         self.first_frame_timeout = first_frame_timeout
         self.force_hdr = force_hdr  # tests: take the HDR (float16) path on an SDR desktop too
+        self.shrink = shrink        # shrink the picture on the graphics card (see gpu.py)
+        self.scale = 1              # how many times smaller than the screen the frames are
+        self._shrinker = None
+        self._trusted = False       # its result was compared with the whole picture and is right
         self.hdr = False            # desktop duplicated as float16 scRGB and converted (see hdr.py)
         self._hdr_conv = None
         self._bpp = 4               # bytes per pixel of the duplicated surface
@@ -219,6 +225,7 @@ class DxgiCapture:
             raise
 
     def _open(self, lib, monitor_index):
+        self._trusted, self.scale = False, 1
         with _MSS() as sct:
             mon = _mss_monitor(sct.monitors, monitor_index)
         target = (int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"]))
@@ -298,6 +305,15 @@ class DxgiCapture:
         self._view = view
         self._size = (int(view.shape[1]), int(view.shape[0]))
 
+        if self.shrink:
+            try:
+                fmt = hdr.DXGI_FORMAT_R16G16B16A16_FLOAT if self.hdr else d3d11.DXGI_FORMAT_B8G8R8A8_UNORM
+                if gpu.shrink_level(sw, sh):
+                    self._shrinker = gpu.MipShrinker(d3d11, dxgi, self._device, self._context, sw, sh, fmt,
+                                                     self._buf.dtype)
+            except Exception as e:
+                log.info("The picture cannot be shrunk on the graphics card (%s): copying it whole", e)
+
         # The first acquisition can be pointer-only with an empty texture: wait for a
         # presented image. None within the timeout -> not usable now (or a static screen).
         deadline = time.perf_counter() + self.first_frame_timeout
@@ -337,13 +353,37 @@ class DxgiCapture:
             if info.LastPresentTime == 0:
                 return False
             texture = res.QueryInterface(self._lib.d3d11.ID3D11Texture2D)
-            self._context.CopyResource(self._staging, texture)
+            if not self._trusted:
+                self._context.CopyResource(self._staging, texture)
+            if self._shrinker is not None:
+                self._shrinker.submit(texture)
             del texture
         finally:
             del res
             self._dup.ReleaseFrame()
-        self._read_staging()
+        if not self._trusted:
+            self._read_staging()
+        if self._shrinker is not None:
+            self._read_small()
         return True
+
+    def _read_small(self):
+        """Use the picture shrunk by the card, once it has proved to be the same as the whole one."""
+        small = self._shrinker.read()
+        if not self._trusted:
+            same = gpu.same_picture(self._buf, small)
+            if same is None:
+                return      # black screen: undecided, the whole picture is used meanwhile
+            if not same:
+                log.warning("The graphics card does not shrink the picture properly: copying it whole")
+                self._shrinker = None
+                return
+            self._trusted = True
+            self._staging = self._surface = None    # not needed any more
+            self._buf = None
+            self.scale = self._shrinker.scale
+            log.info("The graphics card shrinks the picture %d times", self.scale)
+        self._view = self._rotate(self._hdr_conv.convert(small, stride=1) if self.hdr else small[..., 2::-1])
 
     def _read_staging(self):
         rect = self._lib.dxgi.DXGI_MAPPED_RECT()
@@ -381,6 +421,7 @@ class DxgiCapture:
         self._dup = None
         self._surface = None
         self._staging = None
+        self._shrinker = None
         self._output = None
         self._context = None
         self._device = None

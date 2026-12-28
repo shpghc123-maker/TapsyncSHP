@@ -709,6 +709,14 @@ def _reduced_size(img_h, img_w, f):
     return (-(-img_h // f)) // f, (-(-img_w // f)) // f
 
 
+def factor_for_scaled(img_h, img_w, scale):
+    """``downsample`` for a frame that comes already shrunk ``scale`` times (see gpu.py), so the
+    cells cover about as much of the screen as those of the whole frame."""
+    if scale <= 1:
+        return DOWNSAMPLE
+    return max(1, round(reduction_factor(img_h * scale, img_w * scale) / scale ** 0.5))
+
+
 def reduction_factor(img_h, img_w, downsample=DOWNSAMPLE):
     """Area-reduction factor for a frame size: grows past ``downsample`` until the
     reduced grid fits MAX_REDUCED_W x MAX_REDUCED_H, keeping it >= 4 cells per axis."""
